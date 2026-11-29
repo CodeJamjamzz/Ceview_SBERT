@@ -3,8 +3,12 @@ import torch.nn as nn
 from transformers import AutoModel
 
 class TourismClassifier(nn.Module):
-    def __init__(self, model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", hidden_size=512, num_classes=8):
+    def __init__(self, model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", hidden_size=512, num_classes=8, architecture="B"):
         super(TourismClassifier, self).__init__()
+        if architecture not in ("A", "B", "C"):
+            raise ValueError("architecture must be A, B, or C")
+        self.architecture = architecture
+        self.outputs_logits = architecture == "A"
         
         # Load the SBERT backbone
         self.sbert = AutoModel.from_pretrained(model_name)
@@ -13,18 +17,29 @@ class TourismClassifier(nn.Module):
         for param in self.sbert.parameters():
             param.requires_grad = False
             
-        # MiniLM-L12 has hidden size of 384. Concatenating 3 embeddings -> 384 * 3 = 1152
+        # Business story and offerings each produce 384 features: 384 * 2 = 768.
         sbert_out_dim = self.sbert.config.hidden_size
-        concat_dim = sbert_out_dim * 3
+        concat_dim = sbert_out_dim * 2
         
         # Classification head
-        self.classifier = nn.Sequential(
+        layers = [
             nn.Linear(concat_dim, hidden_size),
-            nn.GELU(),
+            nn.ReLU() if architecture == "A" else nn.GELU(),
+        ]
+        if architecture == "C":
+            layers.append(nn.LayerNorm(hidden_size))
+        layers.extend([
             nn.Dropout(0.1),
             nn.Linear(hidden_size, num_classes),
-            nn.Sigmoid()
-        )
+        ])
+        if not self.outputs_logits:
+            layers.append(nn.Sigmoid())
+        self.classifier = nn.Sequential(*layers)
+
+    def train(self, mode=True):
+        super().train(mode)
+        self.sbert.eval()
+        return self
 
     def mean_pooling(self, model_output, attention_mask):
         """
@@ -34,41 +49,35 @@ class TourismClassifier(nn.Module):
         input_mask_expanded = attention_mask.unsqueeze(-1).expand(token_embeddings.size()).float()
         return torch.sum(token_embeddings * input_mask_expanded, 1) / torch.clamp(input_mask_expanded.sum(1), min=1e-9)
 
-    def forward(self, desc_input_ids, desc_attention_mask, 
-                      uvp_input_ids, uvp_attention_mask, 
+    def forward(self, story_input_ids, story_attention_mask,
                       services_input_ids, services_attention_mask):
         
         # We wrap SBERT execution in no_grad to ensure no gradients are computed for the backbone
         # Even though requires_grad=False is set, this saves memory and computation.
         with torch.no_grad():
-            # 1. Description embedding
-            desc_out = self.sbert(input_ids=desc_input_ids, attention_mask=desc_attention_mask)
-            desc_emb = self.mean_pooling(desc_out, desc_attention_mask)
+            # 1. Business story embedding
+            story_out = self.sbert(input_ids=story_input_ids, attention_mask=story_attention_mask)
+            story_emb = self.mean_pooling(story_out, story_attention_mask)
             
-            # 2. UVP embedding
-            uvp_out = self.sbert(input_ids=uvp_input_ids, attention_mask=uvp_attention_mask)
-            uvp_emb = self.mean_pooling(uvp_out, uvp_attention_mask)
-            
-            # 3. Services embedding
+            # 2. Services/products embedding
             serv_out = self.sbert(input_ids=services_input_ids, attention_mask=services_attention_mask)
             serv_emb = self.mean_pooling(serv_out, services_attention_mask)
         
-        # Concatenate the 3 embeddings
+        # Concatenate the two embeddings
         # Shape: (batch_size, concat_dim)
-        concatenated = torch.cat((desc_emb, uvp_emb, serv_emb), dim=1)
+        concatenated = torch.cat((story_emb, serv_emb), dim=1)
         
         # Pass through the classification hidden layers
         logits = self.classifier(concatenated)
         
-        # Note: Sigmoid is applied here as this is the second attempt model architecture.
-        # The output is now probabilities (0 to 1).
+        # A returns logits; B and C apply Sigmoid in the classification head.
         return logits
 
-def get_model():
+def get_model(architecture="B"):
     """
     Returns an instance of the TourismClassifier.
     """
-    return TourismClassifier()
+    return TourismClassifier(architecture=architecture)
 
 if __name__ == "__main__":
     # Dummy verification script
@@ -80,8 +89,7 @@ if __name__ == "__main__":
     dummy_attention_mask = torch.ones((2, 32))
     
     logits = model(
-        desc_input_ids=dummy_input_ids, desc_attention_mask=dummy_attention_mask,
-        uvp_input_ids=dummy_input_ids, uvp_attention_mask=dummy_attention_mask,
+        story_input_ids=dummy_input_ids, story_attention_mask=dummy_attention_mask,
         services_input_ids=dummy_input_ids, services_attention_mask=dummy_attention_mask
     )
     

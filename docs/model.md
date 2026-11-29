@@ -7,10 +7,13 @@ This is a multi-class tourism business classification model built using **PyTorc
 It automates the categorization of tourism businesses based on their textual description, value proposition, and services. Since a business might offer services spanning multiple categories, it supports multi-label classification.
 
 ## Inputs
-The model expects the following input text fields (which may be concatenated or processed together):
-- **Business Description**: A general description of what the business does.
-- **Unique Value Proposition**: What makes the business stand out.
-- **List of Services**: Specific services or amenities provided.
+The model requires exactly two text inputs:
+- **Business story** (`business_story`): Business name/type, location, core offerings, guest experience, and facilities or notable features.
+- **Services/products** (`services`): A nonempty list of offerings or nonempty text. Some overlap with the story is expected.
+
+Each input is tokenized separately with a 128-token limit, mean-pooled into 384 features, and concatenated into 768 classifier input features. Long inputs are truncated; keep stories and offerings concise. This is a two-embedding classifier, not two scalar input neurons. The SBERT backbone remains unchanged and frozen.
+
+The CSV loader assembles stories from the survey columns and reads offerings from `What products, activities, or services do you offer?`. Website links and train/test markers never enter the model text. No separate UVP field is required.
 
 ## Outputs
 The model outputs an array of 8 float values (scores from `0.0` to `1.0`), where each index precisely corresponds to one of the following 8 classes:
@@ -26,12 +29,13 @@ The model outputs an array of 8 float values (scores from `0.0` to `1.0`), where
 
 *Multiple categories can be selected when their scores exceed a chosen threshold.*
 
-## Architecture History
-**1. First Attempt Model Architecture:**
-The initial network followed this structure: `SBERT (sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) -> Linear(1152, 512) -> ReLU -> Dropout(0.1) -> Linear(512, 8)`
+## Architectures
+All variants use two SBERT embeddings and `Linear(768, 512)`:
+- A: ReLU, Dropout(0.1), Linear(512, 8); returns logits.
+- B: GELU, Dropout(0.1), Linear(512, 8), Sigmoid.
+- C: GELU, LayerNorm(512), Dropout(0.1), Linear(512, 8), Sigmoid.
 
-**2. Second Attempt Model Architecture (Current):**
-The current network follows this structure: `SBERT → Concatenate → Linear → GELU → Dropout → Linear → Sigmoid`
+Existing three-input checkpoints with 1,152 classifier input features are incompatible. Train a new classifier in Google Colab using the labeled two-input dataset. Keep the eight category indices unchanged.
 
 ## Interpreting Confidence
 - The scores (0-1) indicate the model's confidence that the business belongs to a category.

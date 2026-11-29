@@ -1,192 +1,120 @@
-"""
-Training script logic.
-Note: Execution of this should be primarily managed in Colab.
-"""
-import torch
-import torch.nn as nn
-import torch.optim as optim
-import json
-import os
+"""Train one architecture on Colab and save its checkpoint and report."""
 import datetime
-import wandb
-import copy
+import json
 import random
+import time
+from pathlib import Path
+
 import numpy as np
-from .evaluate import evaluate_model
+import torch
+from torch import nn
+import wandb
+
+from .evaluate import evaluate_model, collect_predictions, classification_metrics
 from .model import get_model
+from .report import write_report
 
-def setup_wandb(learning_rate, num_epochs, device, patience):
-    """
-    Sets up Weights & Biases login and initialization.
-    Loads API key from .env if present.
-    """
-    # Look for .env in current working directory and in the project root relative to this file
-    env_paths = [".env", os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")]
-    for path in env_paths:
-        if os.path.exists(path):
-            with open(path, "r") as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith("#") and "=" in line:
-                        key, val = line.split("=", 1)
-                        if key.strip() == "WANDB_API_KEY":
-                            api_key = val.strip().strip('"').strip("'")
-                            if api_key and api_key != "your_api_key_here":
-                                os.environ["WANDB_API_KEY"] = api_key
-                                break
+ARCHITECTURES = {
+    "A": "Linear(768,512) -> ReLU -> Dropout(0.1) -> Linear(512,8)",
+    "B": "Linear(768,512) -> GELU -> Dropout(0.1) -> Linear(512,8) -> Sigmoid",
+    "C": "Linear(768,512) -> GELU -> LayerNorm(512) -> Dropout(0.1) -> Linear(512,8) -> Sigmoid",
+}
 
-    try:
-        wandb.login()
-    except Exception as e:
-        print(f"Warning: W&B login failed. If you are offline or in Colab, you may need to authenticate. Error: {e}")
-
-    project_root = os.path.dirname(os.path.dirname(__file__))
-    run = wandb.init(
-        dir=project_root,
-        entity="jamiel062705-cit-university",
-        project="CEVIEW_SBERT",
-        config={
-            "learning_rate": learning_rate,
-            "epochs": num_epochs,
-            "device": device,
-            "optimizer": "Adam",
-            "loss_function": "BCELoss",
-            "early_stopping_patience": patience,
-            "architecture": "SBERT (sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) -> Concatenate -> Linear(1152, 512) -> GELU -> Dropout(0.1) -> Linear(512, 8) -> Sigmoid (Second Attempt)"
-        }
-    )
-    return run
 
 def set_seed(seed=42):
-    """
-    Locks all random seeds for PyTorch, NumPy, and Python to ensure reproducibility.
-    This guarantees that the model initialization and data shuffling are identical across runs.
-    """
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
 
-def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0.001, device="cpu", patience=5):
-    # Lock randomness to ensure reproducibility across different training attempts
-    set_seed(42)
-    
-    print(f"Starting training on {device} for {num_epochs} epochs with patience {patience}...")
-    model = get_model().to(device)
-    
-    project_root = os.path.dirname(os.path.dirname(__file__))
-    # Initialize Weights & Biases run
-    wandb_run = setup_wandb(learning_rate, num_epochs, device, patience)
-    
-    # Track the model architecture and gradients
-    # By default log_freq is 1000 batches. Since this dataset is small (~69 batches/epoch), 
-    # we set it to 10 to ensure we actually capture the parameters.
-    if wandb_run:
-        wandb.watch(model, log="all", log_freq=10)
-    
-    criterion = nn.BCELoss()
-    optimizer = optim.Adam(model.parameters(), lr=learning_rate)
-    
-    best_val_loss = float('inf')
-    best_acc = 0.0
-    best_f1 = 0.0
-    epochs_no_improve = 0
-    best_model_state = None
-    
-    for epoch in range(num_epochs):
-        model.train()
-        total_loss = 0.0
-        
-        for batch_idx, batch in enumerate(train_dataloader):
-            desc_ids = batch['desc_input_ids'].to(device)
-            desc_mask = batch['desc_attention_mask'].to(device)
-            uvp_ids = batch['uvp_input_ids'].to(device)
-            uvp_mask = batch['uvp_attention_mask'].to(device)
-            serv_ids = batch['services_input_ids'].to(device)
-            serv_mask = batch['services_attention_mask'].to(device)
-            targets = batch['labels'].to(device)
-            
-            optimizer.zero_grad()
-            
-            logits = model(
-                desc_input_ids=desc_ids, desc_attention_mask=desc_mask,
-                uvp_input_ids=uvp_ids, uvp_attention_mask=uvp_mask,
-                services_input_ids=serv_ids, services_attention_mask=serv_mask
-            )
-            
-            loss = criterion(logits, targets)
-            loss.backward()
-            optimizer.step()
-            
-            total_loss += loss.item()
-            
-        train_loss = total_loss / len(train_dataloader)
-        val_loss, val_acc, val_f1 = evaluate_model(model, val_dataloader, criterion, device=device)
-        
-        print(f"Epoch {epoch+1}/{num_epochs} - Train Loss: {train_loss:.4f}, Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.4f}, Val F1: {val_f1:.4f}")
-        
-        # Log epoch-level metrics to W&B
-        if wandb_run:
-            wandb.log({
-                "epoch": epoch + 1,
-                "train_loss": train_loss,
-                "val_loss": val_loss,
-                "val_accuracy": val_acc,
-                "val_f1_macro": val_f1
-            })
-        
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            best_acc = val_acc
-            best_f1 = val_f1
-            epochs_no_improve = 0
-            
-            # Save the best model weights in memory
-            best_model_state = copy.deepcopy(model.state_dict())
-            print("New best model state saved in memory!")
-        else:
-            epochs_no_improve += 1
-            print(f"Early stopping counter: {epochs_no_improve} out of {patience}")
-            if epochs_no_improve >= patience:
-                print(f"Early stopping triggered. No improvement for {patience} epochs.")
-                break
-    
-    if best_model_state is not None:
-        print("Restoring best model weights...")
-        model.load_state_dict(best_model_state)
 
-    # Log results to experiments/latest.json
-    experiment_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    log_data = {
-        "experiment_id": experiment_id,
-        "status": "completed",
-        "decision": "pending",
-        "model_type": "sbert",
-        "metrics": {
-            "train_loss": train_loss,
-            "val_loss": best_val_loss,
-            "accuracy": best_acc,
-            "f1_score": best_f1
-        },
-        "comparison_to_previous_best": "",
-        "trained_on": "colab",
-        "next_action": "review"
+def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0.001,
+                device="cpu", patience=5, architecture="B", seed=42,
+                output_dir="saved_models", wandb_mode="online", wandb_entity=None):
+    if architecture not in ARCHITECTURES:
+        raise ValueError("architecture must be A, B, or C")
+    if num_epochs < 1 or patience < 1 or learning_rate <= 0:
+        raise ValueError("epochs, patience, and learning rate must be positive")
+    if not len(train_dataloader) or not len(val_dataloader):
+        raise ValueError("Training and validation loaders must be nonempty")
+    set_seed(seed)
+    experiment_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    run_dir = Path(output_dir) / f"{architecture}_seed{seed}_{experiment_id}"
+    run_dir.mkdir(parents=True, exist_ok=False)
+    model = get_model(architecture).to(device)
+    criterion = nn.BCEWithLogitsLoss() if architecture == "A" else nn.BCELoss()
+    optimizer_class = torch.optim.AdamW if architecture == "C" else torch.optim.Adam
+    optimizer = optimizer_class((p for p in model.parameters() if p.requires_grad), lr=learning_rate)
+    config = {
+        "architecture_type": architecture,
+        "architecture": "Frozen SBERT -> concatenate two mean-pooled embeddings -> " + ARCHITECTURES[architecture],
+        "backbone": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        "epochs": num_epochs, "learning_rate": learning_rate, "seed": seed,
+        "device": str(device), "early_stopping_patience": patience,
+        "optimizer": optimizer_class.__name__, "loss_function": criterion.__class__.__name__,
+        "weight_decay": optimizer.param_groups[0]["weight_decay"],
+        "threshold": 0.5, "batch_size": train_dataloader.batch_size,
+        "train_samples": len(train_dataloader.dataset), "validation_samples": len(val_dataloader.dataset),
+        "parameters": sum(p.numel() for p in model.parameters()),
+        "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
     }
-    
-    project_root = os.path.dirname(os.path.dirname(__file__))
-    experiments_dir = os.path.join(project_root, 'experiments')
-    os.makedirs(experiments_dir, exist_ok=True)
-    with open(os.path.join(experiments_dir, 'latest.json'), 'w') as f:
-        json.dump(log_data, f, indent=2)
-        
-    print(f"Training complete. Results logged to experiments/latest.json")
-    
-    # Keep the W&B run active so the notebook can log test metrics
-    if wandb_run:
-        # Log final validation summary metrics
-        wandb_run.summary["best_val_loss"] = best_val_loss
-        wandb_run.summary["best_accuracy"] = best_acc
-        wandb_run.summary["best_f1_macro"] = best_f1
-        
-    return model
+    run = wandb.init(project="CEVIEW_SBERT", entity=wandb_entity, mode=wandb_mode,
+                     name=f"{architecture}-seed{seed}-{experiment_id}", config=config)
+    history, best_loss, stale, best_epoch = [], float("inf"), 0, 0
+    started = time.perf_counter()
+    try:
+        for epoch in range(1, num_epochs + 1):
+            model.train()
+            loss_sum, count = 0.0, 0
+            for batch in train_dataloader:
+                labels = batch["labels"].to(device)
+                inputs = {key: value.to(device) for key, value in batch.items() if key != "labels"}
+                optimizer.zero_grad()
+                loss = criterion(model(**inputs), labels)
+                if not torch.isfinite(loss):
+                    raise ValueError("Training loss became non-finite")
+                loss.backward()
+                optimizer.step()
+                loss_sum += loss.item() * len(labels)
+                count += len(labels)
+            val_loss, val_acc, val_f1 = evaluate_model(model, val_dataloader, criterion, device)
+            if not np.isfinite(val_loss):
+                raise ValueError("Validation loss became non-finite")
+            row = {"epoch": epoch, "train_loss": loss_sum / count, "val_loss": val_loss,
+                   "val_accuracy": val_acc, "val_f1_macro": val_f1}
+            history.append(row)
+            run.log(row)
+            print(f"{architecture} epoch {epoch}: train={row['train_loss']:.4f}, val={val_loss:.4f}, macro F1={val_f1:.4f}")
+            if val_loss < best_loss:
+                best_loss, best_epoch, stale = val_loss, epoch, 0
+                torch.save(model.state_dict(), run_dir / "best_model.pth")
+            else:
+                stale += 1
+                if stale >= patience:
+                    break
+        model.load_state_dict(torch.load(run_dir / "best_model.pth", map_location=device, weights_only=True))
+        val_loss, targets, probabilities = collect_predictions(model, val_dataloader, criterion, device)
+        metrics = classification_metrics(targets, probabilities)
+        train_loss, train_acc, train_f1 = evaluate_model(model, train_dataloader, criterion, device)
+        result = {
+            "experiment_id": experiment_id, "status": "completed", "decision": "pending",
+            "model_type": "sbert", "trained_on": "colab", "config": config,
+            "best_epoch": best_epoch, "seconds": time.perf_counter() - started,
+            "metrics": {"val_loss": val_loss, **metrics, "train_loss": train_loss,
+                        "train_subset_accuracy": train_acc, "train_f1_macro": train_f1},
+            "history": history, "wandb_url": run.url or "", "run_directory": str(run_dir),
+        }
+        (run_dir / "results.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        write_report(result, targets, probabilities, run_dir / f"{architecture}_report.html")
+        experiments = Path(__file__).resolve().parents[1] / "experiments"
+        experiments.mkdir(exist_ok=True)
+        (experiments / "latest.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        run.summary.update(result["metrics"])
+        model.experiment_result = result
+        print(f"Report: {run_dir / (architecture + '_report.html')}")
+        return model
+    finally:
+        run.finish()
