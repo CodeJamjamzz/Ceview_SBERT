@@ -1,209 +1,185 @@
-"""
-Preprocessing logic for business description, value proposition, and services.
-Also contains the PyTorch Dataset for loading and tokenizing the JSON data.
-"""
-import os
-import json
-import glob
+"""Two-input tokenization and labeled business CSV loading."""
+import csv
+
 import torch
 from torch.utils.data import Dataset, DataLoader
 from transformers import AutoTokenizer
 from sklearn.model_selection import train_test_split
 
-# Explicitly map categories to indices
 TOURISM_CATEGORIES = [
-    "Coastal & Island",              # 0
-    "Adventure & Nature",            # 1
-    "Cultural & Heritage",           # 2
-    "Theme Parks / Entertainment",   # 3
-    "Urban & City",                  # 4
-    "Culinary & Gastronomy",         # 5
-    "Accommodation & Staycation",    # 6
-    "OUT_OF_SCOPE"                   # 7
+    "Coastal & Island", "Adventure & Nature", "Cultural & Heritage",
+    "Theme Parks / Entertainment", "Urban & City", "Culinary & Gastronomy",
+    "Accommodation & Staycation", "OUT_OF_SCOPE",
 ]
-
 CATEGORY_TO_INDEX = {category: idx for idx, category in enumerate(TOURISM_CATEGORIES)}
+MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+CSV_COLUMNS = {
+    "name": "Business name",
+    "type": "Business type",
+    "location": "Location (city / municipality)",
+    "services": "What products, activities, or services do you offer?",
+    "experience": "What can guests actually experience during a visit?",
+    "features": "What facilities, resources, or notable features do you have?",
+    "split": "Testing or Only training",
+}
+
+
+def prepare_inputs(business_story, services):
+    """Validate both inputs; accept offerings as text or a list of strings."""
+    if not isinstance(business_story, str) or not business_story.strip():
+        raise ValueError("business_story must be a nonempty string")
+    if isinstance(services, list):
+        if not services or any(not isinstance(s, str) or not s.strip() for s in services):
+            raise ValueError("services must contain nonempty strings")
+        services = ", ".join(s.strip() for s in services)
+    if not isinstance(services, str) or not services.strip():
+        raise ValueError("services must be nonempty text or a list of strings")
+    return business_story.strip(), services.strip()
+
+
+def tokenize_inputs(tokenizer, business_story, services, max_length=128):
+    story, offerings = prepare_inputs(business_story, services)
+    inputs = {}
+    for field, text in (("story", story), ("services", offerings)):
+        encoded = tokenizer(text, max_length=max_length, padding="max_length",
+                            truncation=True, return_tensors="pt")
+        for kind in ("input_ids", "attention_mask"):
+            inputs[f"{field}_{kind}"] = encoded[kind]
+    return inputs
+
+
+def validate_labels(labels):
+    if not isinstance(labels, list) or not labels:
+        raise ValueError("Each business requires a nonempty list of reviewed labels")
+    unknown = [label for label in labels if label not in CATEGORY_TO_INDEX]
+    if unknown:
+        raise ValueError(f"Unknown tourism labels: {unknown}")
+    if "OUT_OF_SCOPE" in labels and len(set(labels)) > 1:
+        raise ValueError("OUT_OF_SCOPE cannot be combined with tourism categories")
+    return labels
+
+
+def load_data_from_csv(csv_file_path, require_labels=True):
+    """Build stories from survey fields without modifying the source CSV.
+
+    Training accepts seven binary category columns (plus optional OUT_OF_SCOPE),
+    or a labels column of semicolon-separated category names.
+    require_labels=False supports input inspection only, not training.
+    """
+    records = []
+    with open(csv_file_path, encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None:
+            raise ValueError("CSV is empty")
+        reader.fieldnames = [" ".join(name.split()) for name in reader.fieldnames]
+        if len(set(reader.fieldnames)) != len(reader.fieldnames):
+            raise ValueError("CSV contains duplicate column names")
+        required = set(CSV_COLUMNS.values())
+        binary_labels = any(category in reader.fieldnames for category in TOURISM_CATEGORIES)
+        if require_labels:
+            if binary_labels:
+                required.update(TOURISM_CATEGORIES[:-1])
+                if "labels" in reader.fieldnames:
+                    raise ValueError("Use binary category columns or labels, not both")
+            else:
+                required.add("labels")
+        missing = required - set(reader.fieldnames)
+        if missing:
+            raise ValueError(f"CSV is missing required columns: {', '.join(sorted(missing))}")
+        for row_number, row in enumerate(reader, start=2):
+            if None in row:
+                raise ValueError(f"CSV record {row_number}: extra fields; quote embedded commas")
+            values = {key: (row.get(column) or "").strip() for key, column in CSV_COLUMNS.items()}
+            if any(not value for value in values.values()):
+                raise ValueError(f"CSV record {row_number}: business details and split must be nonempty")
+            if values["split"] not in ("Only training", "Testing"):
+                raise ValueError(f"CSV record {row_number}: split must be Only training or Testing")
+            story = (
+                f"{values['name']} is a/an {values['type']} located in {values['location']}. "
+                f"We offer {values['services']}, where guests can {values['experience']}. "
+                f"Our facilities and notable features include {values['features']}."
+            )
+            story, services = prepare_inputs(story, values["services"])
+            record = {"business_name": values["name"], "business_story": story,
+                      "services": services, "split": values["split"]}
+            if require_labels:
+                if binary_labels:
+                    labels = []
+                    for category in TOURISM_CATEGORIES:
+                        if category == "OUT_OF_SCOPE" and category not in reader.fieldnames:
+                            continue
+                        value = (row.get(category) or "").strip()
+                        if value not in ("0", "1"):
+                            raise ValueError(f"CSV record {row_number}: {category} must be 0 or 1")
+                        if value == "1":
+                            labels.append(category)
+                else:
+                    labels = [label.strip() for label in (row.get("labels") or "").split(";") if label.strip()]
+                try:
+                    record["labels"] = validate_labels(labels)
+                except ValueError as error:
+                    raise ValueError(f"CSV record {row_number}: {error}") from error
+            records.append(record)
+    if not records:
+        raise ValueError("CSV contains no business records")
+    return records
+
 
 class TourismDataset(Dataset):
-    def __init__(self, data_list, model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", max_length=128):
-        """
-        data_list: list of dicts with 'description', 'uvp', 'services', 'labels'
-        """
+    def __init__(self, data_list, model_name=MODEL_NAME, max_length=128):
         self.data = data_list
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.max_length = max_length
         self.num_classes = len(TOURISM_CATEGORIES)
+        for item in data_list:
+            prepare_inputs(item.get("business_story"), item.get("services"))
+            validate_labels(item.get("labels"))
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
 
     def __len__(self):
         return len(self.data)
 
     def encode_labels(self, labels):
-        # Create a multi-hot encoded tensor
         encoded = torch.zeros(self.num_classes, dtype=torch.float32)
-        for label in labels:
-            if label in CATEGORY_TO_INDEX:
-                encoded[CATEGORY_TO_INDEX[label]] = 1.0
-            else:
-                # Fallback to out of scope if unrecognised
-                encoded[CATEGORY_TO_INDEX["OUT_OF_SCOPE"]] = 1.0
-        
-        # If no labels were provided, map to out of scope
-        if len(labels) == 0:
-            encoded[CATEGORY_TO_INDEX["OUT_OF_SCOPE"]] = 1.0
-            
+        for label in validate_labels(labels):
+            encoded[CATEGORY_TO_INDEX[label]] = 1.0
         return encoded
 
     def __getitem__(self, idx):
         item = self.data[idx]
-        
-        description = item.get("description", "")
-        uvp = item.get("uvp", "")
-        services_list = item.get("services", [])
-        services = ", ".join(services_list)
-        labels = item.get("labels", [])
-        
-        # Tokenize Description
-        desc_enc = self.tokenizer(
-            description, max_length=self.max_length, padding="max_length", truncation=True, return_tensors="pt"
-        )
-        
-        # Tokenize UVP
-        uvp_enc = self.tokenizer(
-            uvp, max_length=self.max_length, padding="max_length", truncation=True, return_tensors="pt"
-        )
-        
-        # Tokenize Services
-        serv_enc = self.tokenizer(
-            services, max_length=self.max_length, padding="max_length", truncation=True, return_tensors="pt"
-        )
-        
-        # Multi-hot encode labels
-        label_tensor = self.encode_labels(labels)
-        
-        return {
-            "desc_input_ids": desc_enc["input_ids"].squeeze(0),
-            "desc_attention_mask": desc_enc["attention_mask"].squeeze(0),
-            "uvp_input_ids": uvp_enc["input_ids"].squeeze(0),
-            "uvp_attention_mask": uvp_enc["attention_mask"].squeeze(0),
-            "services_input_ids": serv_enc["input_ids"].squeeze(0),
-            "services_attention_mask": serv_enc["attention_mask"].squeeze(0),
-            "labels": label_tensor
-        }
+        encoded = tokenize_inputs(self.tokenizer, item["business_story"], item["services"], self.max_length)
+        return {**{key: value.squeeze(0) for key, value in encoded.items()},
+                "labels": self.encode_labels(item["labels"])}
 
-def load_data_from_json(data_dir: str):
-    """
-    Reads all JSON files in the given directory and aggregates the elements.
-    Expected format per file: A JSON array of objects.
-    """
-    all_data = []
-    search_pattern = os.path.join(data_dir, "*.json")
-    for file_path in glob.glob(search_pattern):
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                file_data = json.load(f)
-                if isinstance(file_data, list):
-                    all_data.extend(file_data)
-        except Exception as e:
-            print(f"Error loading {file_path}: {e}")
-            
-    return all_data
 
-def analyze_data(data_dir: str = "data"):
-    """
-    Analyzes the dataset and returns statistics on total samples, 
-    class distribution, and missing fields.
-    """
-    data_list = load_data_from_json(data_dir)
-    total_samples = len(data_list)
-    
-    class_counts = {category: 0 for category in TOURISM_CATEGORIES}
-    missing_fields = {"description": 0, "uvp": 0, "services": 0, "labels": 0}
-    
-    for item in data_list:
-        labels = item.get("labels", [])
-        if not labels:
-            class_counts["OUT_OF_SCOPE"] += 1
+def split_records(records):
+    """Reserve Testing rows; split Only training businesses 90/10 by group."""
+    groups, assignments, test_data = {}, {}, []
+    for item in records:
+        key = " ".join(item["business_name"].casefold().split())
+        split = item["split"]
+        if key in assignments and assignments[key] != split:
+            raise ValueError(f"Business appears in both training and testing: {item['business_name']}")
+        assignments[key] = split
+        if split == "Testing":
+            test_data.append(item)
+        elif split == "Only training":
+            groups.setdefault(key, []).append(item)
         else:
-            for label in labels:
-                if label in class_counts:
-                    class_counts[label] += 1
-                else:
-                    class_counts["OUT_OF_SCOPE"] += 1
-                    
-        if not item.get("description"):
-            missing_fields["description"] += 1
-        if not item.get("uvp"):
-            missing_fields["uvp"] += 1
-        if not item.get("services"):
-            missing_fields["services"] += 1
-        if "labels" not in item:
-            missing_fields["labels"] += 1
-            
-    return {
-        "total_samples": total_samples,
-        "class_counts": class_counts,
-        "missing_fields": missing_fields
-    }
+            raise ValueError(f"Unknown split: {split}")
+    if not groups or not test_data:
+        raise ValueError("CSV must contain both Only training and Testing records")
+    keys = list(groups)
+    proxy_labels = [sorted({label for row in groups[key] for label in row["labels"]})[0] for key in keys]
+    try:
+        train_keys, val_keys = train_test_split(keys, test_size=0.1, stratify=proxy_labels, random_state=42)
+    except ValueError as error:
+        raise ValueError("Cannot create a stratified 90/10 training/validation split. "
+                         "Check the number of labeled businesses per category. " + str(error)) from error
+    return ([row for key in train_keys for row in groups[key]],
+            [row for key in val_keys for row in groups[key]], test_data)
 
-def get_dataloaders(data_dir="data", batch_size=16, shuffle=True):
-    """
-    Helper function to load data and return a PyTorch DataLoader.
-    """
-    data_list = load_data_from_json(data_dir)
-    dataset = TourismDataset(data_list)
-    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
-    return dataloader
 
-def get_stratified_dataloaders(json_file_path, batch_size=16):
-    """
-    Reads a consolidated JSON file and performs an 80/10/10 stratified split.
-    Returns (train_loader, val_loader, test_loader).
-    """
-    with open(json_file_path, 'r', encoding='utf-8') as f:
-        data_list = json.load(f)
-        
-    # Create proxy labels for stratification (using the first label in the list)
-    proxy_labels = []
-    for item in data_list:
-        labels = item.get("labels", [])
-        if labels and len(labels) > 0:
-            # We sort them to ensure determinism, but picking the first is usually fine
-            proxy_labels.append(sorted(labels)[0])
-        else:
-            proxy_labels.append("OUT_OF_SCOPE")
-            
-    # Split 1: 80% Train, 20% Temp (Val + Test)
-    train_data, temp_data, train_proxy, temp_proxy = train_test_split(
-        data_list, proxy_labels, test_size=0.2, stratify=proxy_labels, random_state=42
-    )
-    
-    # Split 2: 50% Val, 50% Test (from the 20% Temp) -> 10% / 10% of total
-    val_data, test_data = train_test_split(
-        temp_data, test_size=0.5, stratify=temp_proxy, random_state=42
-    )
-    
-    # Create Datasets
-    train_dataset = TourismDataset(train_data)
-    val_dataset = TourismDataset(val_data)
-    test_dataset = TourismDataset(test_data)
-    
-    # Create DataLoaders
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
-    
-    return train_loader, val_loader, test_loader
-
-if __name__ == "__main__":
-    # Test script to verify the logic works
-    print("Testing data loading and preprocessing...")
-    # Using 'data' assuming it runs from project root
-    dataset_list = load_data_from_json("data")
-    print(f"Loaded {len(dataset_list)} items.")
-    
-    if len(dataset_list) > 0:
-        dataset = TourismDataset(dataset_list)
-        sample = dataset[0]
-        print(f"Sample labels tensor: {sample['labels']}")
-        print(f"Sample desc input ids shape: {sample['desc_input_ids'].shape}")
-        print("Preprocessing test passed!")
+def get_stratified_dataloaders(csv_file_path, batch_size=16):
+    train_data, val_data, test_data = split_records(load_data_from_csv(csv_file_path))
+    return tuple(DataLoader(TourismDataset(data), batch_size=batch_size, shuffle=shuffle)
+                 for data, shuffle in ((train_data, True), (val_data, False), (test_data, False)))

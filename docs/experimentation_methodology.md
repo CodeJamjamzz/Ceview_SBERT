@@ -19,7 +19,7 @@ During our experimentation, we explored and implemented several advanced techniq
 
 ## 3. Data Integrity & Stratification
 Our dataset contains roughly 1,383 examples with a mild class imbalance (a 2.73 ratio between the largest and smallest classes). To handle this without artificially injecting synthetic data:
-* **Stratified 80/10/10 Splitting**: Instead of randomly splitting the data, we used strict stratification. This guarantees that the exact class proportions (e.g., 20% Theme Parks) are mirrored perfectly across the Training, Validation, and Testing sets. This ensures that even the smallest minority classes have guaranteed representation during the Final Test, dramatically reducing statistical variance.
+* **CSV assignments and grouped validation split**: Keep rows marked `Testing` held out. Split `Only training` businesses 90/10 into training and validation, grouping normalized business names and stratifying by the alphabetically first label in each group. This proxy does not guarantee exact proportions for every category in a multilabel dataset. Reject business names assigned to both pools.
 * **Macro F1 Evaluation**: Instead of relying purely on standard "Accuracy" (which can be easily tricked by class imbalances), we evaluate our models using the `Macro F1 Score`. This metric treats every class equally, forcing the model to perform well on minority classes to achieve a high score.
 
 ## 4. Reproducibility (Random Seeds) for High-Efficiency Testing

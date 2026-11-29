@@ -1,88 +1,56 @@
 # Training Workflow
 
 ## Environment
-Training is performed on **Google Colab** using **PyTorch**. This IDE (local repo) is in charge of code changes, but the heavy lifting of training is executed on Colab.
+Run real SBERT training only in Google Colab. Local checks use a tiny fake backbone. Never train on the test set or commit model weights.
 
-## Pipeline Diagram
-```mermaid
-graph LR
-  A[Local Code Changes] -->|Commit & Push| B(GitHub)
-  B --> C[Pull to Google Colab]
-  C -->|Run Training Notebook| D{Model Training}
-  D -->|Evaluate Metrics| E[Export Model & Results]
-  E -->|Push Results (JSON ONLY) Back| B
-  E -.->|Upload weights manually| F(HuggingFace / S3)
-  B -->|Pull to Local| A
-```
+## Business CSV dataset
+The active source is `dataset/Business Classification Data.csv`, copied unchanged from the supplied survey CSV. The old consolidated JSON is historical and is not loaded by the training notebook. No old description/UVP conversion is performed.
 
-> [!WARNING]
-> Do **NOT** push the `saved_models/` directory or any `.pth` files back to GitHub. They exceed GitHub's 100MB file limit. Always push the model weights to an external storage service (like HuggingFace) and just push the updated `experiments/latest.json` file back to GitHub.
+The CSV has 586 records: 371 marked `Only training` and 215 marked `Testing`. It matches the supplied `Business Classification Data - Sheet1.csv` byte for byte. Seven category columns use `0` and `1` to specify the reviewed labels; the loader preserves those assignments without relabeling. All rows have at least one positive category.
 
-## Training Execution
+Use the exact seven category names from `docs/model.md` as column headers. An optional `OUT_OF_SCOPE` binary column supports explicit out-of-scope examples, but the supplied file has none. Its eighth target is therefore zero throughout this dataset; this dataset alone does not provide positive training examples for detecting out-of-scope businesses. Blank, nonbinary, all-zero, or contradictory labels raise errors.
 
-**Google Colab Setup:**
-1. Clone this repository into the Colab environment.
-2. Ensure you have the `data/` folder populated with your JSON datasets.
-3. Install dependencies: `pip install -r requirements.txt` (or manually install `torch`, `transformers`, `scikit-learn`, `wandb`).
+The loader also accepts the previous semicolon-separated `labels` format, but a file must use one label format, not both.
 
-### Data Preprocessing
-Before the training loop begins, `model/preprocessing.py` will:
-1. Scan the `data/` folder for all `.json` files. The expected schema for each object in the JSON array is:
-   ```json
-   {
-     "id": 1,
-     "description": "Text...",
-     "uvp": "Text...",
-     "services": ["Service A", "Service B"],
-     "labels": ["Coastal & Island", "Adventure & Nature"]
-   }
-   ```
-2. Convert the `services` array into a single comma-separated string.
-3. Pass the strings through the `transformers.AutoTokenizer` using the `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` tokenizer.
-4. Multi-hot encode the `labels` array into a 1x8 float tensor matching the explicit index map defined in `docs/model.md`.
+Required survey columns:
+- `Business name`
+- `Business type`
+- `Location (city / municipality)`
+- `What products, activities, or services do you offer?`
+- `What can guests actually experience during a visit?`
+- `What facilities, resources, or notable features do you have?`
+- `Testing or Only training`
 
-After preprocessing, the `TourismDataset` serves these tokenized inputs and labels to the training loop.
+The loader normalizes whitespace in headers, including the supplied multiline experience header. Quote values containing commas as normal CSV fields. All business-detail fields and split markers must be nonempty. `Website Links` is optional and excluded from model inputs.
 
-### Dataset Preparation and Class Imbalance
-The dataset contains approximately 1,383 examples with the following class distribution:
-- Accommodation: 423
-- Culinary: 346
-- Adventure: 298
-- Urban: 285
-- Coastal: 282
-- Cultural: 274
-- OUT_OF_SCOPE: 226
-- Theme Parks: 155
+## Two model inputs
+The loader assembles the business story using the name, type, location, offerings, guest experience, and features. The offerings column also supplies the separate services/products input. This matches the story template while making specific offerings available independently. Both inputs use the same tokenizer as inference, with a 128-token limit per field. The classifier combines two 384-feature embeddings into 768 features; existing 1,152-feature checkpoints must be replaced by a new Colab run.
 
-This reveals an imbalance ratio of ~2.73 (423 ÷ 155), which constitutes a **mild/moderate imbalance** (ratio between 2:1 and 5:1). Because the imbalance is not severe, it is not necessary to artificially duplicate (oversample) or remove (undersample) data to make classes strictly equal.
+## Split policy
+- Keep every `Testing` row held out for the final evaluation, never training or model selection.
+- Split `Only training` businesses 90/10 into training and validation using seed 42 and the alphabetically first label per business group as the stratification proxy.
+- Keep repeated normalized business names together within the training/validation split. Reject any business name assigned to both training and testing.
+- The supplied CSV repeats five business names within Testing. These rows remain unchanged; review whether they represent distinct examples before final evaluation, since repeated examples can influence metrics.
+- Fail clearly if labels or category counts cannot support the stratified split; do not silently fall back to another dataset or split.
 
-Instead, the recommended and implemented approach is to perform a **stratified 80/10/10 split (Train/Validation/Test)**. 
-- **Train (80% / ~1,106 examples):** Used to actually teach the model.
-- **Validation (10% / ~138 examples):** Used during training to monitor progress and tune hyperparameters.
-- **Test (10% / ~138 examples):** A completely held-out set used only at the very end to provide an unbiased evaluation of the model's performance.
+Use `training/data_analysis.ipynb` to inspect inputs, assigned splits, and category counts. Training always requires reviewed labels, including on reserved test records, but test records never enter the experiment training or validation loop.
 
-A stratified split ensures that each class maintains roughly the same proportion across all three sets, ensuring that even the smallest classes have representation in the Test set.
+## Architecture experiments and HTML reports
 
-## Reproducibility (Random Seeds)
-Deep learning inherently relies on randomness (e.g., initial weight allocation, shuffling data, dropout). If left unchecked, training the exact same architecture twice will yield different results due to this random variance, making it impossible to confidently compare two different models.
-To fix this, a **crucial step** in this codebase is the `set_seed(42)` function called at the start of `train_model()`. This locks PyTorch, NumPy, and Python's random number generators. Because the randomness is completely deterministic, every run with identical configuration will yield identical results. This allows ML engineers to run a configuration just once and trust the result.
+Upload `training/train_model.ipynb` to Google Colab and select a GPU runtime. The notebook includes the current Python modules, accepts your uploaded labeled CSV, and prompts for your own W&B login and optional Google Drive mount. It does not require pushing a branch before uploading the notebook.
 
-## Evaluation
-The `evaluate.py` script computes **Accuracy**, **Macro F1-Score**, and **Loss** to evaluate how well the model predicts across all 8 classes concurrently (using a `0.5` threshold).
+- Select `A`, `B`, `C`, or `ALL`. `ALL` trains sequentially using the same data split.
+- A uses ReLU and raw logits with BCEWithLogitsLoss and Adam. The screenshot did not specify its optimizer or loss; these are implementation defaults.
+- B uses GELU and Sigmoid with BCELoss and Adam.
+- C adds LayerNorm after GELU and uses Sigmoid, BCELoss, and AdamW (weight decay 0.01).
+- Every variant freezes SBERT and keeps its dropout disabled, while the classification head trains normally.
+- Change `SEEDS` to repeat each architecture. The default is `[42]`; seeds improve repeatability but do not guarantee identical results across hardware or software.
+- The split groups training records by normalized business name and uses the alphabetically first category in each group as a stratification proxy. It does not guarantee exact proportions for every label.
+- Each run saves `best_model.pth`, `results.json`, and `{architecture_type}_report.html` in a unique architecture/seed/time folder. Minimum validation loss determines the checkpoint and early stopping.
+- Reports contain configuration, training and validation loss curves, validation macro F1 curves, per-category metrics, confusion matrices, duration, parameter counts, and a W&B link when available. Final training metrics use the restored checkpoint with dropout disabled.
+- The notebook also saves dataset fingerprint/split records, a comparison table, and a downloadable report archive. Google Drive storage is enabled by default to preserve checkpoints after runtime disconnection.
+- Experiment reports do not evaluate the test set. Choose the final model using validation results before conducting a separate final test.
 
-## Logging & Experiment Tracking
-Every training run must be logged to **Weights & Biases (W&B)** and also summarized locally.
+Load a checkpoint with its matching `get_model(architecture="A")`, `"B"`, or `"C"` configuration. A outputs logits; apply sigmoid before thresholding. B and C already return probabilities. The inference helper applies sigmoid for A and accepts probabilities from B and C.
 
-### 1. Weights & Biases (W&B) Tracking
-During training in Colab, the following metrics and configurations are automatically tracked live:
-- **Hyperparameters (Config)**: learning rate, epochs, device, model architecture.
-- **Epoch-level Metrics**: train loss, val loss, val accuracy, val F1 macro score.
-- **Model gradients/parameters**: tracked using `wandb.watch()`.
-
-### 2. Local Experiment Summary
-After completion, a summary must be saved to `experiments/latest.json` containing:
-1. **Experiment ID**: A unique identifier (date-time hash).
-2. **Status**: Training completion status.
-3. **Decision**: Keep / Reject.
-4. **Metrics**: Best loss, accuracy, and F1 score.
-5. **Trained on**: Environment name (e.g., `colab`).
+The notebook bundles copies of `model.py`, `preprocessing.py`, `evaluate.py`, `report.py`, and `train.py`. Keep those cells synchronized when changing the source modules. Run `python -m unittest training.test_inputs training.test_experiments -v` for offline checks using a tiny fake backbone, without downloading SBERT or running heavy training.
