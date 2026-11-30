@@ -10,7 +10,9 @@ The backend supplies two required fields: `business_story` and `services`. Servi
 }
 ```
 
-The model returns eight outputs in the order specified in `docs/model.md`. Architecture A returns logits; B and C return probabilities. `predict_business` applies sigmoid for A and returns `scores` plus `categories` whose scores exceed the threshold. Scores do not guarantee correctness.
+The model returns eight outputs in the order specified in `docs/model.md`. Architectures A, D, E, and F return logits; B and C return probabilities. `predict_business` applies sigmoid to logits and returns `scores` plus `categories` whose scores exceed their thresholds. Scores do not guarantee correctness.
+
+Pass either one global threshold, an eight-value list in category order, or a dictionary keyed by category name. For a trained checkpoint, use `config["category_thresholds"]` when present; otherwise use `config["threshold"]`. Never retune thresholds using production or test examples.
 
 ## Loading and prediction
 Use the matching architecture and newly trained two-input checkpoint. Old three-input checkpoints cannot load into the 768-feature classifier. Load the model and tokenizer once at backend startup.
@@ -34,7 +36,7 @@ result = predict_business(
     model, tokenizer,
     business_story="Our seaside resort offers overnight stays and kayak rentals.",
     services=["Room accommodation", "Kayak rentals"],
-    threshold=config["threshold"],
+    threshold=config.get("category_thresholds") or config["threshold"],
 )
 ```
 

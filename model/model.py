@@ -5,12 +5,13 @@ from transformers import AutoModel
 class TourismClassifier(nn.Module):
     def __init__(self, model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", hidden_size=256, num_classes=8, architecture="B", dropout=0.3):
         super(TourismClassifier, self).__init__()
-        if architecture not in ("A", "B", "C"):
-            raise ValueError("architecture must be A, B, or C")
+        if architecture not in ("A", "B", "C", "D", "E", "F"):
+            raise ValueError("architecture must be A, B, C, D, E, or F")
         if not isinstance(hidden_size, int) or hidden_size < 1 or not 0 <= dropout < 1:
             raise ValueError("hidden_size must be positive and dropout must be in [0, 1)")
         self.architecture = architecture
-        self.outputs_logits = architecture == "A"
+        self.outputs_logits = architecture in ("A", "D", "E", "F")
+        self.unfrozen_backbone_layers = {"D": 1, "E": 2}.get(architecture, 0)
         
         # Load the SBERT backbone
         self.sbert = AutoModel.from_pretrained(model_name)
@@ -18,17 +19,26 @@ class TourismClassifier(nn.Module):
         # Freeze SBERT weights since we only use it as an embedding extractor
         for param in self.sbert.parameters():
             param.requires_grad = False
+        if self.unfrozen_backbone_layers:
+            transformer_layers = self._transformer_layers()
+            if len(transformer_layers) < self.unfrozen_backbone_layers:
+                raise ValueError("SBERT does not contain enough transformer layers for this architecture")
+            for layer in transformer_layers[-self.unfrozen_backbone_layers:]:
+                for param in layer.parameters():
+                    param.requires_grad = True
             
         # Business story and offerings each produce 384 features: 384 * 2 = 768.
         sbert_out_dim = self.sbert.config.hidden_size
         concat_dim = sbert_out_dim * 2
+        self.gate = nn.Linear(concat_dim, sbert_out_dim) if architecture == "F" else None
+        classifier_input_dim = sbert_out_dim if architecture == "F" else concat_dim
         
         # Classification head
         layers = [
-            nn.Linear(concat_dim, hidden_size),
+            nn.Linear(classifier_input_dim, hidden_size),
             nn.ReLU() if architecture == "A" else nn.GELU(),
         ]
-        if architecture == "C":
+        if architecture in ("C", "D", "E", "F"):
             layers.append(nn.LayerNorm(hidden_size))
         layers.extend([
             nn.Dropout(dropout),
@@ -41,7 +51,17 @@ class TourismClassifier(nn.Module):
     def train(self, mode=True):
         super().train(mode)
         self.sbert.eval()
+        if self.unfrozen_backbone_layers:
+            for layer in self._transformer_layers()[-self.unfrozen_backbone_layers:]:
+                layer.train(mode)
         return self
+
+    def _transformer_layers(self):
+        encoder = getattr(self.sbert, "encoder", None)
+        layers = getattr(encoder, "layer", None)
+        if layers is None:
+            raise ValueError("SBERT backbone must expose transformer layers at encoder.layer")
+        return layers
 
     def mean_pooling(self, model_output, attention_mask):
         """
@@ -54,9 +74,8 @@ class TourismClassifier(nn.Module):
     def forward(self, story_input_ids, story_attention_mask,
                       services_input_ids, services_attention_mask):
         
-        # We wrap SBERT execution in no_grad to ensure no gradients are computed for the backbone
-        # Even though requires_grad=False is set, this saves memory and computation.
-        with torch.no_grad():
+        gradient_context = torch.enable_grad() if self.unfrozen_backbone_layers else torch.no_grad()
+        with gradient_context:
             # 1. Business story embedding
             story_out = self.sbert(input_ids=story_input_ids, attention_mask=story_attention_mask)
             story_emb = self.mean_pooling(story_out, story_attention_mask)
@@ -68,11 +87,14 @@ class TourismClassifier(nn.Module):
         # Concatenate the two embeddings
         # Shape: (batch_size, concat_dim)
         concatenated = torch.cat((story_emb, serv_emb), dim=1)
+        if self.gate is not None:
+            gate = torch.sigmoid(self.gate(concatenated))
+            concatenated = gate * story_emb + (1.0 - gate) * serv_emb
         
         # Pass through the classification hidden layers
         logits = self.classifier(concatenated)
         
-        # A returns logits; B and C apply Sigmoid in the classification head.
+        # A, D, E, and F return logits; B and C apply Sigmoid in the classification head.
         return logits
 
 def get_model(architecture="B", hidden_size=256, dropout=0.3):

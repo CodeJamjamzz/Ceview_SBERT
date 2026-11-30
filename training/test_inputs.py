@@ -123,15 +123,16 @@ class InputTests(unittest.TestCase):
 
     @patch("model.model.AutoModel.from_pretrained", side_effect=lambda *a, **k: TinyBackbone())
     def test_inference_architectures_and_dimensions(self, mocked):
-        for architecture in ("A", "B", "C"):
+        for architecture in ("A", "B", "C", "D", "E", "F"):
             model = get_model(architecture)
-            self.assertEqual(model.classifier[0].in_features, 2 * model.sbert.config.hidden_size)
+            expected_features = model.sbert.config.hidden_size if architecture == "F" else 2 * model.sbert.config.hidden_size
+            self.assertEqual(model.classifier[0].in_features, expected_features)
             tokenizer = self.tokenizer()
-            result = predict_business(model, tokenizer, "Story", ["Tours"])
+            result = predict_business(model, tokenizer, "Story", ["Tours"], threshold=[0.5] * 8)
             self.assertEqual(len(result["scores"]), 8)
             self.assertTrue(all(0 <= score <= 1 for score in result["scores"].values()))
             output = model(**tokenize_inputs(tokenizer, "Story", ["Tours"]))
-            expected = output.sigmoid() if architecture == "A" else output
+            expected = output.sigmoid() if architecture in ("A", "D", "E", "F") else output
             torch.testing.assert_close(torch.tensor(list(result["scores"].values())), expected[0])
 
     def test_explicit_splits_and_aliases(self):
@@ -178,6 +179,25 @@ class InputTests(unittest.TestCase):
         records.append({**records[0], "split": "Testing"})
         with self.assertRaisesRegex(ValueError, "both training and testing"):
             split_records(records)
+
+    def test_split_balances_every_label_proportionally(self):
+        records = []
+        labels = ["Coastal & Island", "Adventure & Nature", "Cultural & Heritage"]
+        for index in range(100):
+            record_labels = [labels[index % len(labels)]]
+            if index % 5 == 0:
+                record_labels.append("Culinary & Gastronomy")
+            records.append({"business_name": f"Business {index}",
+                            "split": "Only training", "labels": record_labels})
+        records.append({"business_name": "Held out", "split": "Testing",
+                        "labels": ["OUT_OF_SCOPE"]})
+
+        _, validation, _ = split_records(records)
+        self.assertEqual(len(validation), 10)
+        for label in labels + ["Culinary & Gastronomy"]:
+            total = sum(label in row["labels"] for row in records[:-1])
+            observed = sum(label in row["labels"] for row in validation)
+            self.assertLessEqual(abs(observed - total * 0.1), 1)
 
 if __name__ == "__main__":
     unittest.main()

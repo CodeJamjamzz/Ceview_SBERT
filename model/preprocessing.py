@@ -1,10 +1,10 @@
 """Two-input tokenization and labeled business CSV loading."""
 import csv
+import random
 
 import torch
 from torch.utils.data import Dataset, DataLoader
 from transformers import AutoTokenizer
-from sklearn.model_selection import train_test_split
 
 TOURISM_CATEGORIES = [
     "Coastal & Island", "Adventure & Nature", "Cultural & Heritage",
@@ -153,8 +153,48 @@ class TourismDataset(Dataset):
                 "labels": self.encode_labels(item["labels"])}
 
 
+def _multilabel_group_split(groups, validation_fraction=0.1, seed=42, attempts=2000):
+    """Choose whole business groups whose label proportions best match development data."""
+    keys = sorted(groups)
+    validation_group_count = max(1, round(len(keys) * validation_fraction))
+    if validation_group_count >= len(keys):
+        raise ValueError("Not enough business groups for separate training and validation pools")
+
+    def label_counts(selected_keys):
+        counts = {label: 0 for label in TOURISM_CATEGORIES}
+        for key in selected_keys:
+            for row in groups[key]:
+                for label in set(row["labels"]):
+                    counts[label] += 1
+        return counts
+
+    totals = label_counts(keys)
+    targets = {label: count * validation_fraction for label, count in totals.items()}
+    eligible = [label for label, count in totals.items() if count >= 2]
+
+    def score(selected_keys):
+        counts = label_counts(selected_keys)
+        proportional_error = sum(
+            ((counts[label] - targets[label]) / max(targets[label], 1.0)) ** 2
+            for label in TOURISM_CATEGORIES
+        )
+        missing_label_penalty = sum(counts[label] == 0 for label in eligible) * 10.0
+        return missing_label_penalty + proportional_error
+
+    rng = random.Random(seed)
+    best = None
+    best_score = float("inf")
+    for _ in range(attempts):
+        candidate = tuple(sorted(rng.sample(keys, validation_group_count)))
+        candidate_score = score(candidate)
+        if candidate_score < best_score or (candidate_score == best_score and candidate < best):
+            best, best_score = candidate, candidate_score
+    validation_keys = set(best)
+    return [key for key in keys if key not in validation_keys], list(best)
+
+
 def split_records(records):
-    """Reserve Testing rows; split Only training businesses 90/10 by group."""
+    """Reserve Testing rows; split legacy development businesses by all labels."""
     if any(row["split"] in ("train", "val", "test", "excluded_duplicate") for row in records):
         pools = {"train": [], "val": [], "test": []}
         assignments = {}
@@ -187,13 +227,7 @@ def split_records(records):
             raise ValueError(f"Unknown split: {split}")
     if not groups or not test_data:
         raise ValueError("CSV must contain both Only training and Testing records")
-    keys = list(groups)
-    proxy_labels = [sorted({label for row in groups[key] for label in row["labels"]})[0] for key in keys]
-    try:
-        train_keys, val_keys = train_test_split(keys, test_size=0.1, stratify=proxy_labels, random_state=42)
-    except ValueError as error:
-        raise ValueError("Cannot create a stratified 90/10 training/validation split. "
-                         "Check the number of labeled businesses per category. " + str(error)) from error
+    train_keys, val_keys = _multilabel_group_split(groups)
     return ([row for key in train_keys for row in groups[key]],
             [row for key in val_keys for row in groups[key]], test_data)
 
