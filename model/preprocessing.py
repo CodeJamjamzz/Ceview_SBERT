@@ -71,7 +71,9 @@ def load_data_from_csv(csv_file_path, require_labels=True):
         reader = csv.DictReader(handle)
         if reader.fieldnames is None:
             raise ValueError("CSV is empty")
-        reader.fieldnames = [" ".join(name.split()) for name in reader.fieldnames]
+        aliases = {"split": CSV_COLUMNS["split"], "Out of Scope": "OUT_OF_SCOPE"}
+        reader.fieldnames = [aliases.get(" ".join(name.split()), " ".join(name.split()))
+                             for name in reader.fieldnames]
         if len(set(reader.fieldnames)) != len(reader.fieldnames):
             raise ValueError("CSV contains duplicate column names")
         required = set(CSV_COLUMNS.values())
@@ -92,8 +94,8 @@ def load_data_from_csv(csv_file_path, require_labels=True):
             values = {key: (row.get(column) or "").strip() for key, column in CSV_COLUMNS.items()}
             if any(not value for value in values.values()):
                 raise ValueError(f"CSV record {row_number}: business details and split must be nonempty")
-            if values["split"] not in ("Only training", "Testing"):
-                raise ValueError(f"CSV record {row_number}: split must be Only training or Testing")
+            if values["split"] not in ("Only training", "Testing", "train", "val", "test", "excluded_duplicate"):
+                raise ValueError(f"CSV record {row_number}: unknown split assignment")
             story = (
                 f"{values['name']} is a/an {values['type']} located in {values['location']}. "
                 f"We offer {values['services']}, where guests can {values['experience']}. "
@@ -153,6 +155,23 @@ class TourismDataset(Dataset):
 
 def split_records(records):
     """Reserve Testing rows; split Only training businesses 90/10 by group."""
+    if any(row["split"] in ("train", "val", "test", "excluded_duplicate") for row in records):
+        pools = {"train": [], "val": [], "test": []}
+        assignments = {}
+        for row in records:
+            split = row["split"]
+            if split == "excluded_duplicate":
+                continue
+            if split not in pools:
+                raise ValueError("Do not mix explicit and legacy split formats")
+            key = " ".join(row["business_name"].casefold().split())
+            if key in assignments and assignments[key] != split:
+                raise ValueError(f"Business appears in multiple splits: {row['business_name']}")
+            assignments[key] = split
+            pools[split].append(row)
+        if not all(pools.values()):
+            raise ValueError("Explicit splits require nonempty train, val, and test pools")
+        return pools["train"], pools["val"], pools["test"]
     groups, assignments, test_data = {}, {}, []
     for item in records:
         key = " ".join(item["business_name"].casefold().split())

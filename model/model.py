@@ -3,10 +3,12 @@ import torch.nn as nn
 from transformers import AutoModel
 
 class TourismClassifier(nn.Module):
-    def __init__(self, model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", hidden_size=512, num_classes=8, architecture="B"):
+    def __init__(self, model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", hidden_size=256, num_classes=8, architecture="B", dropout=0.3):
         super(TourismClassifier, self).__init__()
         if architecture not in ("A", "B", "C"):
             raise ValueError("architecture must be A, B, or C")
+        if not isinstance(hidden_size, int) or hidden_size < 1 or not 0 <= dropout < 1:
+            raise ValueError("hidden_size must be positive and dropout must be in [0, 1)")
         self.architecture = architecture
         self.outputs_logits = architecture == "A"
         
@@ -29,7 +31,7 @@ class TourismClassifier(nn.Module):
         if architecture == "C":
             layers.append(nn.LayerNorm(hidden_size))
         layers.extend([
-            nn.Dropout(0.1),
+            nn.Dropout(dropout),
             nn.Linear(hidden_size, num_classes),
         ])
         if not self.outputs_logits:
@@ -73,11 +75,11 @@ class TourismClassifier(nn.Module):
         # A returns logits; B and C apply Sigmoid in the classification head.
         return logits
 
-def get_model(architecture="B"):
+def get_model(architecture="B", hidden_size=256, dropout=0.3):
     """
     Returns an instance of the TourismClassifier.
     """
-    return TourismClassifier(architecture=architecture)
+    return TourismClassifier(architecture=architecture, hidden_size=hidden_size, dropout=dropout)
 
 if __name__ == "__main__":
     # Dummy verification script

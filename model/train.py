@@ -33,30 +33,37 @@ def set_seed(seed=42):
 
 def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0.001,
                 device="cpu", patience=5, architecture="B", seed=42,
-                output_dir="saved_models", wandb_mode="online", wandb_entity=None):
+                output_dir="saved_models", wandb_mode="online", wandb_entity=None,
+                hidden_size=256, dropout=0.3, weight_decay=0.01, threshold=0.5):
     if architecture not in ARCHITECTURES:
         raise ValueError("architecture must be A, B, or C")
     if num_epochs < 1 or patience < 1 or learning_rate <= 0:
         raise ValueError("epochs, patience, and learning rate must be positive")
     if not len(train_dataloader) or not len(val_dataloader):
         raise ValueError("Training and validation loaders must be nonempty")
+    if not np.isfinite(weight_decay) or weight_decay < 0 or not 0 <= threshold <= 1:
+        raise ValueError("weight_decay must be nonnegative and threshold must be in [0, 1]")
     set_seed(seed)
     experiment_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = Path(output_dir) / f"{architecture}_seed{seed}_{experiment_id}"
     run_dir.mkdir(parents=True, exist_ok=False)
-    model = get_model(architecture).to(device)
+    model = get_model(architecture, hidden_size=hidden_size, dropout=dropout).to(device)
     criterion = nn.BCEWithLogitsLoss() if architecture == "A" else nn.BCELoss()
     optimizer_class = torch.optim.AdamW if architecture == "C" else torch.optim.Adam
-    optimizer = optimizer_class((p for p in model.parameters() if p.requires_grad), lr=learning_rate)
+    optimizer = optimizer_class((p for p in model.parameters() if p.requires_grad), lr=learning_rate, weight_decay=weight_decay)
     config = {
         "architecture_type": architecture,
-        "architecture": "Frozen SBERT -> concatenate two mean-pooled embeddings -> " + ARCHITECTURES[architecture],
+        "architecture": "Frozen SBERT -> concatenate two mean-pooled embeddings -> " + ARCHITECTURES[architecture].replace("512", str(hidden_size)).replace("0.1", str(dropout)),
         "backbone": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
         "epochs": num_epochs, "learning_rate": learning_rate, "seed": seed,
         "device": str(device), "early_stopping_patience": patience,
         "optimizer": optimizer_class.__name__, "loss_function": criterion.__class__.__name__,
         "weight_decay": optimizer.param_groups[0]["weight_decay"],
-        "threshold": 0.5, "batch_size": train_dataloader.batch_size,
+        "hidden_size": hidden_size, "dropout": dropout,
+        "threshold": threshold, "threshold_mode": "global",
+        "threshold_comparison": "probability > threshold",
+        "threshold_selection": "manual; no automatic tuning",
+        "batch_size": train_dataloader.batch_size,
         "train_samples": len(train_dataloader.dataset), "validation_samples": len(val_dataloader.dataset),
         "parameters": sum(p.numel() for p in model.parameters()),
         "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
@@ -80,7 +87,7 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
                 optimizer.step()
                 loss_sum += loss.item() * len(labels)
                 count += len(labels)
-            val_loss, val_acc, val_f1 = evaluate_model(model, val_dataloader, criterion, device)
+            val_loss, val_acc, val_f1 = evaluate_model(model, val_dataloader, criterion, device, threshold)
             if not np.isfinite(val_loss):
                 raise ValueError("Validation loss became non-finite")
             row = {"epoch": epoch, "train_loss": loss_sum / count, "val_loss": val_loss,
@@ -97,8 +104,8 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
                     break
         model.load_state_dict(torch.load(run_dir / "best_model.pth", map_location=device, weights_only=True))
         val_loss, targets, probabilities = collect_predictions(model, val_dataloader, criterion, device)
-        metrics = classification_metrics(targets, probabilities)
-        train_loss, train_acc, train_f1 = evaluate_model(model, train_dataloader, criterion, device)
+        metrics = classification_metrics(targets, probabilities, threshold)
+        train_loss, train_acc, train_f1 = evaluate_model(model, train_dataloader, criterion, device, threshold)
         result = {
             "experiment_id": experiment_id, "status": "completed", "decision": "pending",
             "model_type": "sbert", "trained_on": "colab", "config": config,
@@ -112,7 +119,7 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
         experiments = Path(__file__).resolve().parents[1] / "experiments"
         experiments.mkdir(exist_ok=True)
         (experiments / "latest.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-        run.summary.update(result["metrics"])
+        run.summary.update({**result["metrics"], "threshold": threshold})
         model.experiment_result = result
         print(f"Report: {run_dir / (architecture + '_report.html')}")
         return model

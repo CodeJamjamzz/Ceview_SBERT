@@ -16,13 +16,17 @@ The model returns eight outputs in the order specified in `docs/model.md`. Archi
 Use the matching architecture and newly trained two-input checkpoint. Old three-input checkpoints cannot load into the 768-feature classifier. Load the model and tokenizer once at backend startup.
 
 ```python
+import json
 import torch
 from transformers import AutoTokenizer
 from model.model import get_model
 from model.preprocessing import MODEL_NAME
 from model.inference import predict_business
 
-model = get_model(architecture="B")
+with open("results.json", encoding="utf-8") as handle:
+    config = json.load(handle)["config"]
+model = get_model(architecture=config["architecture_type"],
+                  hidden_size=config["hidden_size"], dropout=config["dropout"])
 model.load_state_dict(torch.load("best_model.pth", map_location="cpu", weights_only=True))
 model.eval()
 tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
@@ -30,6 +34,7 @@ result = predict_business(
     model, tokenizer,
     business_story="Our seaside resort offers overnight stays and kayak rentals.",
     services=["Room accommodation", "Kayak rentals"],
+    threshold=config["threshold"],
 )
 ```
 

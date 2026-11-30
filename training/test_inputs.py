@@ -134,6 +134,29 @@ class InputTests(unittest.TestCase):
             expected = output.sigmoid() if architecture == "A" else output
             torch.testing.assert_close(torch.tensor(list(result["scores"].values())), expected[0])
 
+    def test_explicit_splits_and_aliases(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.write_csv(folder, labels=None)
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                row = next(csv.DictReader(handle))
+            row.pop(CSV_COLUMNS["split"])
+            row.update({c: "0" for c in TOURISM_CATEGORIES[:-1]})
+            row["Out of Scope"] = "1"
+            rows = [{**row, "Business name": split, "split": split}
+                    for split in ("train", "val", "test", "excluded_duplicate")]
+            with path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+            records = load_data_from_csv(path)
+            self.assertEqual(records[0]["labels"], ["OUT_OF_SCOPE"])
+            pools = split_records(records)
+            self.assertEqual([len(pool) for pool in pools], [1, 1, 1])
+            self.assertEqual([pool[0]["split"] for pool in pools], ["train", "val", "test"])
+            records[1]["business_name"] = " TRAIN "
+            with self.assertRaisesRegex(ValueError, "multiple splits"):
+                split_records(records)
+
     def records(self):
         records = [{"business_name": f"Business {i}", "split": "Only training",
                     "labels": ["Coastal & Island" if i % 2 else "Adventure & Nature"]}
