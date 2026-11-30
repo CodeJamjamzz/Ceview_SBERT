@@ -21,8 +21,10 @@ def collect_predictions(model, dataloader, criterion, device="cpu"):
     return total_loss / sum(len(x) for x in targets), torch.cat(targets).numpy(), torch.cat(probabilities).numpy()
 
 
-def classification_metrics(targets, probabilities):
-    predictions = probabilities > 0.5
+def classification_metrics(targets, probabilities, threshold=0.5):
+    if not 0 <= threshold <= 1:
+        raise ValueError("threshold must be between 0 and 1")
+    predictions = probabilities > threshold
     return {
         "subset_accuracy": float(accuracy_score(targets, predictions)),
         "f1_macro": float(f1_score(targets, predictions, average="macro", zero_division=0)),
@@ -33,7 +35,7 @@ def classification_metrics(targets, probabilities):
     }
 
 
-def evaluate_model(model, dataloader, criterion, device="cpu"):
+def evaluate_model(model, dataloader, criterion, device="cpu", threshold=0.5):
     loss, targets, probabilities = collect_predictions(model, dataloader, criterion, device)
-    metrics = classification_metrics(targets, probabilities)
+    metrics = classification_metrics(targets, probabilities, threshold)
     return loss, metrics["subset_accuracy"], metrics["f1_macro"]

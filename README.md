@@ -9,4 +9,4 @@ The model is built using **PyTorch** and takes a business story and a services/p
 See `docs/model.md` for the core model contract.
 See `docs/training.md` for how to train the model using Google Colab and details on **dataset preparation and class imbalance strategies**.
 
-The active dataset is `dataset/Business Classification Data.csv`. The dataset includes seven binary category columns that the loader reads directly. The Colab notebook preserves its Testing assignments and uses a two-input, 768-feature classifier.
+The active dataset is `dataset/Business Classification Data.csv`. The dataset includes eight binary category columns, including Out of Scope, and explicit train/val/test assignments. The loader excludes duplicate-marked rows. The Colab notebook uses a two-input, 768-feature classifier with a configurable 256-unit head, dropout 0.3, and weight decay 0.01. See docs/training.md for dataset provenance, threshold settings, and checkpoint loading.

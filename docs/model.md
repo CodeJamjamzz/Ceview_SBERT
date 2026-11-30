@@ -30,14 +30,14 @@ The model outputs an array of 8 float values (scores from `0.0` to `1.0`), where
 *Multiple categories can be selected when their scores exceed a chosen threshold.*
 
 ## Architectures
-All variants use two SBERT embeddings and `Linear(768, 512)`:
-- A: ReLU, Dropout(0.1), Linear(512, 8); returns logits.
-- B: GELU, Dropout(0.1), Linear(512, 8), Sigmoid.
-- C: GELU, LayerNorm(512), Dropout(0.1), Linear(512, 8), Sigmoid.
+All variants use two SBERT embeddings and `Linear(768, 256)`:
+- A: ReLU, Dropout(0.3), Linear(256, 8); returns logits.
+- B: GELU, Dropout(0.3), Linear(256, 8), Sigmoid.
+- C: GELU, LayerNorm(256), Dropout(0.3), Linear(256, 8), Sigmoid.
 
 Existing three-input checkpoints with 1,152 classifier input features are incompatible. Train a new classifier in Google Colab using the labeled two-input dataset. Keep the eight category indices unchanged.
 
 ## Interpreting Confidence
 - The scores (0-1) indicate the model's confidence that the business belongs to a category.
-- **High confidence ≠ High correctness**: A high score means the text strongly matches patterns for that category, but it could still be a false positive (e.g., a restaurant that mentions a "stay" might be misclassified as a hotel).
+- **High confidence â‰  High correctness**: A high score means the text strongly matches patterns for that category, but it could still be a false positive (e.g., a restaurant that mentions a "stay" might be misclassified as a hotel).
 - The `OUT_OF_SCOPE` class helps filter out irrelevant queries.

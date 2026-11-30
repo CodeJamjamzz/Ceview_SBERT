@@ -63,7 +63,7 @@ def write_report(result, targets, probabilities, destination):
         "<h1>Training results</h1><p>Frozen SBERT tourism multilabel classification. "
         "Checkpoint selection uses minimum validation loss. The test set was not evaluated.</p>"
         "<h2>Run summary</h2>" + table([summary]) + link +
-        "<p>Subset accuracy requires every label to match. F1, precision, and recall use threshold 0.5. "
+        "<p>Subset accuracy requires every label to match. F1, precision, and recall use the threshold listed in Configuration. "
         "Undefined precision/recall/F1 values are reported as zero. Hamming loss is the fraction of incorrect labels. "
         "Final training metrics use the restored checkpoint in evaluation mode; epoch training loss includes dropout.</p>"
         "<h2>Configuration</h2>" + table([{"parameter": key, "value": value} for key, value in config.items()]) +

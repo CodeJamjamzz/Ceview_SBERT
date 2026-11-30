@@ -60,6 +60,15 @@ class ExperimentTests(unittest.TestCase):
                 expected = expected.sigmoid()
             np.testing.assert_allclose(probabilities, expected.numpy(), rtol=1e-6)
 
+    def test_threshold_changes_metrics(self):
+        from model.evaluate import classification_metrics
+        targets = np.array([[1, 0], [0, 1]])
+        probabilities = np.array([[0.45, 0.1], [0.1, 0.45]])
+        self.assertEqual(classification_metrics(targets, probabilities)["f1_macro"], 0)
+        self.assertEqual(classification_metrics(targets, probabilities, 0.4)["f1_macro"], 1)
+        with self.assertRaises(ValueError):
+            classification_metrics(targets, probabilities, 1.1)
+
     def test_report(self):
         result = {'config': {'architecture_type': 'A', 'seed': 42, 'threshold': 0.5, 'example': '<script>'},
                   'history': [{'epoch': 1, 'train_loss': 0.7, 'val_loss': 0.6, 'val_f1_macro': 0.2}],
@@ -83,12 +92,18 @@ class ExperimentTests(unittest.TestCase):
             with patch('model.train.wandb.init', return_value=run), patch('model.train.__file__', str(Path(temp) / 'model/train.py')):
                 for architecture in ('A', 'B', 'C'):
                     trained = train_model(loader, loader, num_epochs=1, architecture=architecture,
-                                          output_dir=temp, wandb_mode='disabled')
+                                          output_dir=temp, wandb_mode='disabled', threshold=0.4)
                     result = trained.experiment_result
                     folder = Path(result['run_directory'])
                     self.assertTrue((folder / 'best_model.pth').exists())
                     self.assertTrue((folder / f'{architecture}_report.html').exists())
                     self.assertEqual(result['best_epoch'], 1)
+                    self.assertEqual(result['config']['threshold'], 0.4)
+                    self.assertEqual(result['config']['threshold_mode'], 'global')
+                    self.assertEqual(run.summary.update.call_args.args[0]['threshold'], 0.4)
+                    self.assertEqual(result['config']['hidden_size'], 256)
+                    self.assertEqual(result['config']['dropout'], 0.3)
+                    self.assertEqual(result['config']['weight_decay'], 0.01)
                     self.assertEqual(result['config']['optimizer'], 'AdamW' if architecture == 'C' else 'Adam')
                     self.assertEqual(json.loads((folder / 'results.json').read_text())['status'], 'completed')
             self.assertEqual(run.finish.call_count, 3)
