@@ -1,6 +1,7 @@
 """Multilabel evaluation shared by training and HTML reports."""
 import torch
-from sklearn.metrics import accuracy_score, f1_score, hamming_loss, precision_score, recall_score
+import numpy as np
+from sklearn.metrics import accuracy_score, f1_score, fbeta_score, hamming_loss, precision_score, recall_score
 
 
 def collect_predictions(model, dataloader, criterion, device="cpu"):
@@ -22,9 +23,12 @@ def collect_predictions(model, dataloader, criterion, device="cpu"):
 
 
 def classification_metrics(targets, probabilities, threshold=0.5):
-    if not 0 <= threshold <= 1:
-        raise ValueError("threshold must be between 0 and 1")
-    predictions = probabilities > threshold
+    thresholds = np.asarray(threshold, dtype=float)
+    if thresholds.ndim > 1 or np.any(~np.isfinite(thresholds)) or np.any((thresholds < 0) | (thresholds > 1)):
+        raise ValueError("threshold must be a number or one value per category between 0 and 1")
+    if thresholds.ndim == 1 and len(thresholds) != probabilities.shape[1]:
+        raise ValueError("per-category thresholds must match the number of model outputs")
+    predictions = probabilities > thresholds
     return {
         "subset_accuracy": float(accuracy_score(targets, predictions)),
         "f1_macro": float(f1_score(targets, predictions, average="macro", zero_division=0)),
@@ -33,6 +37,26 @@ def classification_metrics(targets, probabilities, threshold=0.5):
         "recall_macro": float(recall_score(targets, predictions, average="macro", zero_division=0)),
         "hamming_loss": float(hamming_loss(targets, predictions)),
     }
+
+
+def optimize_class_thresholds(targets, probabilities, beta=1.0, candidates=None):
+    """Tune one threshold per label on validation predictions using F-beta."""
+    if beta <= 0:
+        raise ValueError("threshold beta must be positive")
+    candidates = np.asarray(candidates if candidates is not None else np.arange(0.05, 1.0, 0.05))
+    if candidates.ndim != 1 or not len(candidates) or np.any((candidates < 0) | (candidates > 1)):
+        raise ValueError("threshold candidates must contain values between 0 and 1")
+    thresholds = []
+    for category_index in range(probabilities.shape[1]):
+        scores = []
+        for candidate in candidates:
+            predictions = probabilities[:, category_index] > candidate
+            scores.append(fbeta_score(targets[:, category_index], predictions, beta=beta,
+                                      zero_division=0))
+        best_score = max(scores)
+        tied = [candidate for candidate, score in zip(candidates, scores) if score == best_score]
+        thresholds.append(min(tied, key=lambda value: (abs(value - 0.5), value)))
+    return np.asarray(thresholds, dtype=float)
 
 
 def evaluate_model(model, dataloader, criterion, device="cpu", threshold=0.5):

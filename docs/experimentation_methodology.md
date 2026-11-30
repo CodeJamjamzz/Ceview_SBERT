@@ -7,7 +7,7 @@ To ensure our model is scientifically robust and will perform well in the real w
 
 1. **The "Wide Net" Phase**: We run multiple experiments with different configurations (changing optimizers, learning rates, layer architectures). During this phase, we **only** evaluate the model against the 10% Validation Set. 
 2. **Selecting the Champion**: We compare the experiments in Weights & Biases (W&B) and select the single "Champion Model" based entirely on the lowest `val_loss` and highest `val_f1_macro`. 
-3. **The Final Test**: Only after the Champion Model is selected do we evaluate it against the completely unseen 10% Test Set. We calculate the `test_loss` and test metrics **exactly once**. By never checking the Test Set during experimentation, we completely avoid **"Data Leakage"** (the cardinal sin of accidentally training the model to memorize the test data).
+3. **The Final Test**: Only after the Champion Model is selected do we evaluate it against the completely unseen held-out test set. We calculate the `test_loss` and test metrics **exactly once**. The test set does not participate in training, threshold tuning, checkpointing, hyperparameter selection, or champion selection.
 
 ## 2. Training Optimization & Guardrail Techniques
 During our experimentation, we explored and implemented several advanced techniques to squeeze the best performance out of the model while protecting it from overfitting:
@@ -18,23 +18,29 @@ During our experimentation, we explored and implemented several advanced techniq
 * **Advanced Optimizers**: We experimented with swapping the standard `Adam` optimizer for `AdamW` (Adam with decoupled Weight Decay) to provide better regularization and prevent the model from overfitting on our small dataset.
 
 ## 3. Data Integrity & Stratification
-Our dataset contains roughly 1,383 examples with a mild class imbalance (a 2.73 ratio between the largest and smallest classes). To handle this without artificially injecting synthetic data:
-* **CSV assignments and grouped validation split**: Keep rows marked `Testing` held out. Split `Only training` businesses 90/10 into training and validation, grouping normalized business names and stratifying by the alphabetically first label in each group. This proxy does not guarantee exact proportions for every category in a multilabel dataset. Reject business names assigned to both pools.
+Our dataset contains 1,095 rows, including 8 excluded duplicates. To handle its multilabel imbalance without artificially injecting synthetic data:
+* **CSV assignments and grouped multilabel validation split**: Keep rows marked `Testing` held out. For legacy files, group normalized business names and evaluate all category labels when selecting 10% of development business groups for validation. The deterministic search minimizes per-label prevalence differences and prioritizes validation coverage for labels with enough support. It targets proportional representation, not identical category counts, because multilabel overlap and indivisible business groups make exact equality impossible. Reject business names assigned to both pools and preserve explicit CSV assignments exactly.
 * **Macro F1 Evaluation**: Instead of relying purely on standard "Accuracy" (which can be easily tricked by class imbalances), we evaluate our models using the `Macro F1 Score`. This metric treats every class equally, forcing the model to perform well on minority classes to achieve a high score.
 
-## 4. Reproducibility (Random Seeds) for High-Efficiency Testing
-Deep learning is highly non-deterministic due to random weight initialization, data shuffling, and Dropout layers. To ensure that our experiments are perfectly comparable, we "frozen" the randomness:
-* We implemented a `set_seed(42)` function that completely locks PyTorch, NumPy, and Python's random number generators at the start of every training run.
-* **Why this is crucial for efficiency**: By making every run 100% deterministic, we completely eliminate "lucky" or "unlucky" random initializations. This means we do not have to waste time and computing power training the exact same configuration 3 to 5 times just to find its average performance. 
-* **Comparing Models Easily**: Because the random variance is removed, we only need to train a new configuration exactly **once**. If Attempt B gets a lower `val_loss` than Attempt A, we can confidently and easily declare that the architecture/hyperparameter changes caused the improvement, making our testing phase incredibly fast and scientifically accurate.
+## 4. Reproducibility and Random Seeds
+Deep learning can vary because of initialization, data order, dropout, hardware, and nondeterministic operations. `set_seed` controls Python, NumPy, PyTorch, and loader randomness where supported, but a fixed seed does not guarantee identical results across all hardware and software.
+* Run each candidate with 3 to 5 seeds and compare its mean and variability, rather than declaring a winner from one favorable run.
+* Use the same seed set and split for fair architecture comparisons. `MODEL_OVERRIDES` permits architecture-specific seeds only when intentionally documented.
+* Rank individual runs using validation macro F1 and validation loss, then confirm that the selected configuration remains competitive across seeds.
 
 ## 5. Observability and Code Parity
 To ensure a smooth transition between local development and cloud training:
 * **Weights & Biases (W&B) Tracking**: We integrated industry-standard MLOps observability. Every run streams its loss curves, hardware utilization, and hyperparameters live to a cloud dashboard. This allows us to visually compare 5-10 different attempts side-by-side to easily pick the champion model.
 * **Environment Parity (Absolute Paths)**: We structured the codebase to be entirely decoupled. Using `os.path.abspath`, our scripts dynamically resolve their file paths. This means the exact same code runs flawlessly whether it is executed in a local Windows IDE or inside a Linux-based Google Colab notebook, completely eliminating "file not found" errors during cloud deployment.
 
-## 6. Current Architecture Status (SBERT Frozen)
-As of our latest finalized attempt:
-* The SBERT backbone (`paraphrase-multilingual-MiniLM-L12-v2`) is strictly **frozen** (`requires_grad = False`). It acts purely as a static feature extractor.
-* We have **not** yet attempted an "unfrozen" training run where the SBERT layers are allowed to learn and adjust to our specific tourism dataset.
-* *(Note: The label `sbert-unfrozen-final` is currently used as a naming convention placeholder in our integration docs, but the architecture itself remains frozen pending future experiments).*
+## 6. Architecture and Fine-Tuning Status
+* Architectures A, B, and C remain unchanged and keep `paraphrase-multilingual-MiniLM-L12-v2` frozen for reproducible comparison with previous runs.
+* Architecture D fine-tunes the final SBERT transformer layer. Architecture E fine-tunes the final two layers.
+* Architecture F keeps SBERT frozen and learns a gate that combines story and services embeddings before classification.
+* D and E use a `1e-5` backbone learning rate, a separately configurable classifier learning rate, and a GELU, LayerNorm, Dropout head that returns logits for `BCEWithLogitsLoss`.
+* The Colab grid can compare hidden sizes 128, 256, and 512 with dropout 0.3, 0.4, and 0.5. Select candidates using validation results; these options do not imply measured improvement until experiments are completed.
+
+## 7. Threshold and Champion Policy
+* Tune per-category thresholds only on validation predictions. Store them with the checkpoint and reuse them unchanged for test and production inference.
+* Use F-beta with beta 1 for balanced macro F1, beta below 1 when false positives cost more, or beta above 1 when false negatives cost more.
+* Select the champion by highest validation macro F1, breaking ties with lower validation loss. Evaluate only that accepted champion once on the held-out test set.
