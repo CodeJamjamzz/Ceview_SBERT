@@ -30,7 +30,8 @@ def figure_image(figure, description):
 
 def write_report(result, targets, probabilities, destination):
     config, history = result["config"], result["history"]
-    predictions = probabilities > config["threshold"]
+    thresholds = config.get("category_thresholds")
+    predictions = probabilities > (config["threshold"] if thresholds is None else thresholds)
     per_class = classification_report(targets, predictions, target_names=TOURISM_CATEGORIES,
                                       output_dict=True, zero_division=0)
     rows = [{"category": category, **per_class[category]} for category in TOURISM_CATEGORIES]
@@ -40,7 +41,7 @@ def write_report(result, targets, probabilities, destination):
     loss_ax.plot(epochs, [row["train_loss"] for row in history], label="Training")
     loss_ax.plot(epochs, [row["val_loss"] for row in history], label="Validation")
     loss_ax.axvline(result["best_epoch"], color="gray", linestyle=":", label="Best epoch")
-    loss_ax.set(xlabel="Epoch", ylabel="Binary cross-entropy", title="Learning curves")
+    loss_ax.set(xlabel="Epoch", ylabel="Training objective", title="Learning curves")
     loss_ax.legend()
     f1_ax.plot(epochs, [row["val_f1_macro"] for row in history], label="Validation macro F1")
     f1_ax.set(xlabel="Epoch", ylabel="F1", ylim=(0, 1), title="Validation performance")
@@ -60,8 +61,9 @@ def write_report(result, targets, probabilities, destination):
     run_url = result.get("wandb_url", "")
     link = f'<p>W&amp;B: <a href="{html.escape(run_url, quote=True)}">Training run</a></p>' if run_url.startswith("https://") else ""
     body = (
-        "<h1>Training results</h1><p>Frozen SBERT tourism multilabel classification. "
-        "Checkpoint selection uses minimum validation loss. The test set was not evaluated.</p>"
+        "<h1>Training results</h1><p>SBERT tourism multilabel classification. "
+        f"Checkpoint criterion: {html.escape(config.get('selection_metric', 'validation loss'))}. "
+        "The test set was not evaluated.</p>"
         "<h2>Run summary</h2>" + table([summary]) + link +
         "<p>Subset accuracy requires every label to match. F1, precision, and recall use the threshold listed in Configuration. "
         "Undefined precision/recall/F1 values are reported as zero. Hamming loss is the fraction of incorrect labels. "

@@ -92,6 +92,27 @@ class ExperimentTests(unittest.TestCase):
         self.assertIn('thr-percat-0p4-0p4-0p4-0p4-0p4-0p4-0p4-0p4', per_category_name)
         self.assertNotEqual(global_name, per_category_name)
 
+    def test_weighted_bce_uses_training_counts_and_weights_only_positives(self):
+        from model.train import build_loss, training_positive_weights
+
+        labels = torch.zeros((8, 8))
+        labels[0, :3] = 1
+        labels[1:5, 0] = 1
+        labels[1:4, 2] = 1
+        row_data = [{"labels": row} for row in labels]
+        weight_config = training_positive_weights(row_data)
+        self.assertEqual(weight_config["positive_weights"], [1.0, 5.0, 1.0] + [1.0] * 5)
+        target = labels[:1]
+        logits = torch.zeros_like(target)
+        expected = nn.functional.binary_cross_entropy_with_logits(
+            logits, target, pos_weight=torch.tensor(weight_config["positive_weights"])
+        )
+        for outputs_logits in (True, False):
+            criterion = build_loss(SimpleNamespace(outputs_logits=outputs_logits), "weighted_bce",
+                                   positive_weights=weight_config["positive_weights"])
+            outputs = logits if outputs_logits else logits.sigmoid()
+            torch.testing.assert_close(criterion(outputs, target), expected)
+
     def test_report(self):
         result = {'config': {'architecture_type': 'A', 'seed': 42, 'threshold': 0.5, 'example': '<script>'},
                   'history': [{'epoch': 1, 'train_loss': 0.7, 'val_loss': 0.6, 'val_f1_macro': 0.2}],
