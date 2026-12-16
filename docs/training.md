@@ -42,7 +42,7 @@ Use `training/data_analysis.ipynb` to inspect inputs, assigned splits, and categ
 
 Upload `training/train_model.ipynb` to Google Colab and select a GPU runtime. The notebook includes the current Python modules, accepts your uploaded labeled CSV, and prompts for your own W&B login and optional Google Drive mount. It does not require pushing a branch before uploading the notebook.
 
-- Select `A`, `B`, `C`, `D`, `E`, `F`, or `ALL`. `ALL` trains sequentially using the same data split.
+- Select a comma-separated architecture list such as `D,E,F`, or `ALL` to compare all six using the same data split.
 - A uses ReLU and raw logits with BCEWithLogitsLoss and Adam with weight decay 0.01. The screenshot did not specify its optimizer or loss; these are implementation defaults.
 - B uses GELU and Sigmoid with BCELoss and Adam with weight decay 0.01.
 - C adds LayerNorm after GELU and uses Sigmoid, BCELoss, and AdamW (weight decay 0.01).
@@ -50,9 +50,10 @@ Upload `training/train_model.ipynb` to Google Colab and select a GPU runtime. Th
 - E matches D but fine-tunes the final two SBERT transformer layers.
 - F keeps SBERT frozen and replaces concatenation with learned gated fusion, allowing the model to weight story and services evidence before the GELU, LayerNorm, and Dropout head.
 - D and E use separate optimizer groups: `BACKBONE_LEARNING_RATE=1e-5` for unfrozen SBERT parameters and `LEARNING_RATE` for the classifier. A, B, and C remain unchanged and keep SBERT frozen.
-- Use `SEEDS` for the default 3-to-5 seed set and `MODEL_OVERRIDES` when an architecture needs its own seeds or threshold settings.
-- Set `RUN_HYPERPARAMETER_GRID=True` to evaluate combinations of head/backbone learning rates, weight decay, batch size, hidden size, dropout, patience, and loss function. The notebook prints the planned run count before training. Keep it false for a single configuration.
-- Change `SEEDS` to repeat each architecture. The default is `[42]`; seeds improve repeatability but do not guarantee identical results across hardware or software.
+- The default staged search runs 10 trials per architecture with a fixed 0.5 threshold. It starts with four matched loss controls (BCE, weighted BCE, focal gamma 1.5, and focal gamma 2.0) and fills the remaining trials with reproducibly sampled settings.
+- Weighted BCE derives weights from the training split. It increases the weight of positives for less common categories using their negative-to-positive ratio, floors weights at 1, and caps them at 5 by default. The run records label counts and applied weights.
+- The three best candidates with at least 0.70 validation recall in every category advance to multiple-seed evaluation. The default seeds are `[42, 123, 2026]`, so the notebook reuses the screening run and adds up to six runs after the default 30 screening trials. The champion must meet the recall floor on every finalist seed. It ranks eligible configurations by mean macro F1 and uses unweighted validation BCE as a common tie-breaker across loss strategies.
+- Set `RUN_STAGED_SEARCH=False` for the manual settings, architecture overrides, or the regular hyperparameter grid. `SEEDS` controls repetitions in both modes.
 - Legacy splitting evaluates all eight labels over 2,000 deterministic candidate group assignments and selects the validation assignment closest to the development label proportions. Explicit CSV assignments remain unchanged.
 - Each run saves `best_model.pth`, `results.json`, and `{architecture_type}_report.html` in a unique configuration folder. `SELECTION_METRIC` determines whether checkpointing and early stopping prioritize validation macro F1 or validation loss.
 - Run folders and W&B names use `{architecture}_seed-{seed}_{threshold}_h-{hidden}_drop-{dropout}_loss-{loss}_{timestamp}`. Global thresholds include their value, per-category thresholds list all eight values in category order, and validation-optimized thresholds use `thr-auto-fbeta-{beta}`. Decimal points appear as `p`, for example `0p4`, so names remain filesystem-safe.
@@ -65,12 +66,12 @@ Load a checkpoint with its matching architecture configuration. A, D, E, and F o
 The notebook bundles copies of `model.py`, `preprocessing.py`, `evaluate.py`, `report.py`, and `train.py`. Keep those cells synchronized when changing the source modules. Run `python -m unittest training.test_inputs training.test_experiments -v` for offline checks using a tiny fake backbone, without downloading SBERT or running heavy training.
 
 ## Regularization and thresholds
-The default head uses 256 hidden units, dropout 0.3, and weight decay 0.01. A through C keep SBERT frozen; D and E partially fine-tune it. Early stopping restores the minimum-validation-loss checkpoint. These are candidate settings, not measured improvements. Compare hidden sizes 128/256/512 and dropout 0.3/0.4/0.5 on validation data using several seeds.
+The default head uses 256 hidden units, dropout 0.3, and weight decay 0.01. A through C and F keep SBERT frozen. D and E partially fine-tune it. Early stopping restores the checkpoint selected by the configured validation metric. The staged search uses macro F1.
 
-Set `HIDDEN_SIZE`, `DROPOUT`, `WEIGHT_DECAY`, and `THRESHOLD` in the Colab settings cell. The scalar threshold defaults to 0.5 and controls validation/training metrics and HTML reports, not the loss or checkpoint criterion. Tune it on validation only and use the same threshold in `predict_business(..., threshold=0.4)`. A lower threshold generally selects more labels; inspect both precision and recall. Category-specific thresholds are not implemented.
+Set `HIDDEN_SIZE`, `DROPOUT`, `WEIGHT_DECAY`, and `GLOBAL_THRESHOLD` for the manual experiment or the matched loss controls. The staged search fixes the decision threshold at 0.5 for every candidate and finalist.
 
 Reload checkpoints with `get_model(architecture=config["architecture_type"], hidden_size=config["hidden_size"], dropout=config["dropout"])`, where config comes from results.json. For previous 512-unit checkpoints, pass `hidden_size=512, dropout=0.1`. The new default head is incompatible with their dimensions.
 
-Threshold modes are `global`, `per_category`, and `optimize_macro_f1`. Optimization searches validation predictions only and stores eight thresholds in category order. `THRESHOLD_BETA=1.0` maximizes per-category F1; values below 1 favor precision and values above 1 favor recall. W&B and `results.json` record the mode, beta, global fallback, and final category thresholds.
+Manual threshold modes are `global`, `per_category`, and `optimize_macro_f1`. Automatic tuning uses validation predictions from the restored checkpoint and stores eight thresholds in category order. During checkpoint selection, automatic mode uses the fixed global threshold. `THRESHOLD_BETA=1.0` maximizes per-category F1. Values below 1 favor precision and values above 1 favor recall. W&B and `results.json` record the mode, beta, global threshold, and final category thresholds.
 
-The notebook ranks configurations by mean validation macro F1 across their seeds and then mean validation loss, recording variability in `aggregate_comparison.json` and the decision in `champion_selection.json`. It selects a representative checkpoint only from the winning configuration. Keep `RUN_FINAL_TEST=False` throughout experimentation. After accepting the validation-selected champion, set it to true for one held-out test evaluation; the notebook refuses to overwrite an existing `test_results.json` in the same session.
+The notebook records per-run recall in `comparison.json`, seed variability in `aggregate_comparison.json`, and the decision in `champion_selection.json`. To run the separate final test, enter the accepted champion's experiment ID in the optional final-test cell. The cell checks the dataset fingerprint and refuses to overwrite an existing `test_results.json` in the same session.

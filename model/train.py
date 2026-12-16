@@ -13,6 +13,7 @@ import wandb
 from .evaluate import (evaluate_model, collect_predictions, classification_metrics,
                        optimize_class_thresholds)
 from .model import get_model
+from .preprocessing import TOURISM_CATEGORIES, TourismDataset
 from .report import write_report
 
 ARCHITECTURES = {
@@ -41,11 +42,61 @@ class FocalLoss(nn.Module):
         return ((1.0 - torch.exp(-base_loss)) ** self.gamma * base_loss).mean()
 
 
-def build_loss(model, loss_function="auto", focal_gamma=2.0):
+class WeightedBCELoss(nn.Module):
+    def __init__(self, outputs_logits, positive_weights):
+        super().__init__()
+        self.outputs_logits = outputs_logits
+        weights = torch.as_tensor(positive_weights, dtype=torch.float32)
+        if (weights.shape != (len(TOURISM_CATEGORIES),)
+                or not torch.isfinite(weights).all() or (weights <= 0).any()):
+            raise ValueError("weighted_bce requires a positive finite weight for each category")
+        self.register_buffer("positive_weights", weights)
+
+    def forward(self, outputs, targets):
+        if self.outputs_logits:
+            return nn.functional.binary_cross_entropy_with_logits(
+                outputs, targets, pos_weight=self.positive_weights
+            )
+        weights = torch.where(targets == 1, self.positive_weights, 1.0)
+        return nn.functional.binary_cross_entropy(outputs, targets, weight=weights)
+
+
+def training_positive_weights(dataset, cap=5.0):
+    if not np.isfinite(cap) or cap < 1:
+        raise ValueError("positive_weight_cap must be finite and at least 1")
+    if isinstance(dataset, TourismDataset):
+        labels = [dataset.encode_labels(row["labels"]) for row in dataset.data]
+    else:
+        labels = [row["labels"] for row in dataset]
+    positives = torch.stack(labels).sum(0).numpy()
+    negatives = len(dataset) - positives
+    # Labels with no examples on one side receive neutral weights.
+    ratios = np.divide(negatives, positives, out=np.ones_like(positives),
+                       where=(positives > 0) & (negatives > 0))
+    weights = np.clip(ratios, 1.0, cap).tolist()
+    return {
+        "positive_weight_cap": cap,
+        "training_label_counts": {
+            category: {"positive": int(positive), "negative": int(negative),
+                       "negative_to_positive_ratio": float(negative / positive) if positive else None,
+                       "positive_weight": weight}
+            for category, positive, negative, weight in zip(
+                TOURISM_CATEGORIES, positives, negatives, weights
+            )
+        },
+        "positive_weights": weights,
+    }
+
+
+def build_loss(model, loss_function="auto", focal_gamma=2.0, positive_weights=None):
     if loss_function == "focal":
         return FocalLoss(model.outputs_logits, focal_gamma)
+    if loss_function == "weighted_bce":
+        if positive_weights is None:
+            raise ValueError("weighted_bce requires training-derived positive weights")
+        return WeightedBCELoss(model.outputs_logits, positive_weights)
     if loss_function not in ("auto", "bce"):
-        raise ValueError("loss_function must be auto, bce, or focal")
+        raise ValueError("loss_function must be auto, bce, focal, or weighted_bce")
     return nn.BCEWithLogitsLoss() if model.outputs_logits else nn.BCELoss()
 
 
@@ -87,7 +138,7 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
                 hidden_size=256, dropout=0.3, weight_decay=0.01, threshold=0.5,
                 backbone_learning_rate=1e-5, threshold_mode="global",
                 class_thresholds=None, threshold_beta=1.0, loss_function="auto",
-                focal_gamma=2.0, selection_metric="val_f1_macro"):
+                focal_gamma=2.0, selection_metric="val_f1_macro", positive_weight_cap=5.0):
     if architecture not in ARCHITECTURES:
         raise ValueError("architecture must be A, B, C, D, E, or F")
     if num_epochs < 1 or patience < 1 or learning_rate <= 0 or backbone_learning_rate <= 0:
@@ -106,6 +157,8 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
         if class_thresholds is None or len(class_thresholds) != 8 or any(not 0 <= value <= 1 for value in class_thresholds):
             raise ValueError("per_category mode requires eight thresholds between 0 and 1")
     metric_threshold = class_thresholds if threshold_mode == "per_category" else threshold
+    weight_config = (training_positive_weights(train_dataloader.dataset, positive_weight_cap)
+                     if loss_function == "weighted_bce" else {})
     set_seed(seed)
     experiment_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_name = build_run_name(
@@ -115,7 +168,8 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
     run_dir = Path(output_dir) / run_name
     run_dir.mkdir(parents=True, exist_ok=False)
     model = get_model(architecture, hidden_size=hidden_size, dropout=dropout).to(device)
-    criterion = build_loss(model, loss_function, focal_gamma)
+    criterion = build_loss(model, loss_function, focal_gamma,
+                           weight_config.get("positive_weights")).to(device)
     optimizer_class = torch.optim.AdamW if architecture in ("C", "D", "E", "F") else torch.optim.Adam
     if architecture in ("D", "E"):
         optimizer = optimizer_class([
@@ -144,6 +198,8 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
         "threshold_comparison": "probability > threshold",
         "threshold_selection": "validation F-beta optimization" if threshold_mode == "optimize_macro_f1" else "manual",
         "selection_metric": selection_metric, "focal_gamma": focal_gamma,
+        "loss_strategy": loss_function,
+        **weight_config,
         "batch_size": train_dataloader.batch_size,
         "train_samples": len(train_dataloader.dataset), "validation_samples": len(val_dataloader.dataset),
         "parameters": sum(p.numel() for p in model.parameters()),
@@ -168,21 +224,9 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
                 optimizer.step()
                 loss_sum += loss.item() * len(labels)
                 count += len(labels)
-            if threshold_mode == "optimize_macro_f1":
-                val_loss, epoch_targets, epoch_probabilities = collect_predictions(
-                    model, val_dataloader, criterion, device
-                )
-                epoch_thresholds = optimize_class_thresholds(
-                    epoch_targets, epoch_probabilities, beta=threshold_beta
-                )
-                epoch_metrics = classification_metrics(
-                    epoch_targets, epoch_probabilities, epoch_thresholds
-                )
-                val_acc, val_f1 = epoch_metrics["subset_accuracy"], epoch_metrics["f1_macro"]
-            else:
-                val_loss, val_acc, val_f1 = evaluate_model(
-                    model, val_dataloader, criterion, device, metric_threshold
-                )
+            val_loss, val_acc, val_f1 = evaluate_model(
+                model, val_dataloader, criterion, device, metric_threshold
+            )
             if not np.isfinite(val_loss):
                 raise ValueError("Validation loss became non-finite")
             row = {"epoch": epoch, "train_loss": loss_sum / count, "val_loss": val_loss,
@@ -205,13 +249,26 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
             metric_threshold = optimize_class_thresholds(targets, probabilities, beta=threshold_beta)
             config["category_thresholds"] = metric_threshold.tolist()
         metrics = classification_metrics(targets, probabilities, metric_threshold)
+        clipped = np.clip(probabilities.astype(np.float64), 1e-7, 1 - 1e-7)
+        validation_bce = -np.mean(targets * np.log(clipped)
+                                  + (1 - targets) * np.log1p(-clipped))
+        predicted = probabilities > np.asarray(metric_threshold)
+        positives = targets.sum(axis=0)
+        recall = np.divide((predicted * targets).sum(axis=0, dtype=np.float64), positives,
+                           out=np.zeros_like(positives, dtype=np.float64), where=positives > 0)
+        per_category = {
+            category: {"recall": float(value), "support": int(support)}
+            for category, value, support in zip(TOURISM_CATEGORIES, recall, positives)
+        }
         train_loss, train_acc, train_f1 = evaluate_model(model, train_dataloader, criterion, device, metric_threshold)
         result = {
             "experiment_id": experiment_id, "status": "completed", "decision": "pending",
             "model_type": "sbert", "trained_on": "colab", "config": config,
             "best_epoch": best_epoch, "seconds": time.perf_counter() - started,
-            "metrics": {"val_loss": val_loss, **metrics, "train_loss": train_loss,
+            "metrics": {"val_loss": val_loss, "val_bce": float(validation_bce), **metrics,
+                        "min_category_recall": float(recall.min()), "train_loss": train_loss,
                         "train_subset_accuracy": train_acc, "train_f1_macro": train_f1},
+            "validation_category_recall": per_category,
             "history": history, "wandb_url": run.url or "", "run_directory": str(run_dir),
         }
         (run_dir / "results.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
