@@ -81,6 +81,15 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(thresholds.shape, (2,))
         self.assertEqual(classification_metrics(targets, probabilities, thresholds)["f1_macro"], 1)
 
+    def test_threshold_optimization_can_prioritize_minimum_recall(self):
+        targets = np.array([[1], [1], [0], [0], [0], [0]])
+        probabilities = np.array([[0.9], [0.3], [0.4], [0.4], [0.4], [0.4]])
+        unconstrained = optimize_class_thresholds(targets, probabilities, candidates=[0.2, 0.5])
+        constrained = optimize_class_thresholds(targets, probabilities, candidates=[0.2, 0.5],
+                                                minimum_recall=0.7)
+        np.testing.assert_allclose(unconstrained, [0.5])
+        np.testing.assert_allclose(constrained, [0.2])
+
     def test_run_names_distinguish_threshold_experiments(self):
         from model.train import build_run_name
         global_name = build_run_name('D', 42, 'global', 0.4, None, 1.0,

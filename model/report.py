@@ -34,7 +34,8 @@ def write_report(result, targets, probabilities, destination):
     predictions = probabilities > (config["threshold"] if thresholds is None else thresholds)
     per_class = classification_report(targets, predictions, target_names=TOURISM_CATEGORIES,
                                       output_dict=True, zero_division=0)
-    rows = [{"category": category, **per_class[category]} for category in TOURISM_CATEGORIES]
+    rows = [{"category": category, "threshold": config["threshold"] if thresholds is None else thresholds[index],
+             **per_class[category]} for index, category in enumerate(TOURISM_CATEGORIES)]
     figure = Figure(figsize=(12, 4))
     loss_ax, f1_ax = figure.subplots(1, 2)
     epochs = [row["epoch"] for row in history]
@@ -65,7 +66,8 @@ def write_report(result, targets, probabilities, destination):
         f"Checkpoint criterion: {html.escape(config.get('selection_metric', 'validation loss'))}. "
         "The test set was not evaluated.</p>"
         "<h2>Run summary</h2>" + table([summary]) + link +
-        "<p>Subset accuracy requires every label to match. F1, precision, and recall use the threshold listed in Configuration. "
+        "<p>Subset accuracy requires every label to match. Final F1, precision, and recall use the saved decision thresholds. "
+        "Fixed-threshold metrics use the global threshold before calibration. The F1 gap is training macro F1 minus validation macro F1. "
         "Undefined precision/recall/F1 values are reported as zero. Hamming loss is the fraction of incorrect labels. "
         "Final training metrics use the restored checkpoint in evaluation mode; epoch training loss includes dropout.</p>"
         "<h2>Configuration</h2>" + table([{"parameter": key, "value": value} for key, value in config.items()]) +
