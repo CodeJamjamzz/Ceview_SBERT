@@ -10,8 +10,8 @@ import torch
 from torch import nn
 import wandb
 
-from .evaluate import (evaluate_model, collect_predictions, classification_metrics,
-                       optimize_class_thresholds)
+from .evaluate import (collect_predictions, classification_metrics,
+                       optimize_class_thresholds, unweighted_bce)
 from .model import get_model
 from .preprocessing import TOURISM_CATEGORIES, TourismDataset
 from .report import write_report
@@ -138,7 +138,8 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
                 hidden_size=256, dropout=0.3, weight_decay=0.01, threshold=0.5,
                 backbone_learning_rate=1e-5, threshold_mode="global",
                 class_thresholds=None, threshold_beta=1.0, loss_function="auto",
-                focal_gamma=2.0, selection_metric="val_f1_macro", positive_weight_cap=5.0):
+                focal_gamma=2.0, selection_metric="val_f1_macro", positive_weight_cap=5.0,
+                threshold_minimum_recall=0.0):
     if architecture not in ARCHITECTURES:
         raise ValueError("architecture must be A, B, C, D, E, or F")
     if num_epochs < 1 or patience < 1 or learning_rate <= 0 or backbone_learning_rate <= 0:
@@ -151,8 +152,10 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
         raise ValueError("threshold_mode must be global, per_category, or optimize_macro_f1")
     if threshold_beta <= 0:
         raise ValueError("threshold beta must be positive")
-    if selection_metric not in ("val_loss", "val_f1_macro"):
-        raise ValueError("selection_metric must be val_loss or val_f1_macro")
+    if not 0 <= threshold_minimum_recall <= 1:
+        raise ValueError("threshold_minimum_recall must be in [0, 1]")
+    if selection_metric not in ("val_loss", "val_f1_macro", "val_bce"):
+        raise ValueError("selection_metric must be val_loss, val_bce, or val_f1_macro")
     if threshold_mode == "per_category":
         if class_thresholds is None or len(class_thresholds) != 8 or any(not 0 <= value <= 1 for value in class_thresholds):
             raise ValueError("per_category mode requires eight thresholds between 0 and 1")
@@ -195,6 +198,7 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
         "threshold": threshold, "threshold_mode": threshold_mode,
         "category_thresholds": list(class_thresholds) if threshold_mode == "per_category" else None,
         "threshold_beta": threshold_beta,
+        "threshold_minimum_recall": threshold_minimum_recall,
         "threshold_comparison": "probability > threshold",
         "threshold_selection": "validation F-beta optimization" if threshold_mode == "optimize_macro_f1" else "manual",
         "selection_metric": selection_metric, "focal_gamma": focal_gamma,
@@ -207,7 +211,7 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
     }
     run = wandb.init(project="CEVIEW_SBERT", entity=wandb_entity, mode=wandb_mode,
                      name=run_name, config=config)
-    history, best_loss, best_f1, stale, best_epoch = [], float("inf"), float("-inf"), 0, 0
+    history, best_rank, stale, best_epoch = [], None, 0, 0
     started = time.perf_counter()
     try:
         for epoch in range(1, num_epochs + 1):
@@ -224,20 +228,21 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
                 optimizer.step()
                 loss_sum += loss.item() * len(labels)
                 count += len(labels)
-            val_loss, val_acc, val_f1 = evaluate_model(
-                model, val_dataloader, criterion, device, metric_threshold
-            )
+            val_loss, targets, probabilities = collect_predictions(model, val_dataloader, criterion, device)
+            val_metrics = classification_metrics(targets, probabilities, metric_threshold)
+            val_acc, val_f1 = val_metrics["subset_accuracy"], val_metrics["f1_macro"]
+            val_bce = unweighted_bce(targets, probabilities)
             if not np.isfinite(val_loss):
                 raise ValueError("Validation loss became non-finite")
             row = {"epoch": epoch, "train_loss": loss_sum / count, "val_loss": val_loss,
-                   "val_accuracy": val_acc, "val_f1_macro": val_f1}
+                   "val_accuracy": val_acc, "val_f1_macro": val_f1, "val_bce": val_bce}
             history.append(row)
             run.log(row)
             print(f"{architecture} epoch {epoch}: train={row['train_loss']:.4f}, val={val_loss:.4f}, macro F1={val_f1:.4f}")
-            improved = (val_loss < best_loss if selection_metric == "val_loss"
-                        else val_f1 > best_f1 or (val_f1 == best_f1 and val_loss < best_loss))
-            if improved:
-                best_loss, best_f1, best_epoch, stale = val_loss, val_f1, epoch, 0
+            rank = {"val_loss": (val_loss,), "val_bce": (val_bce, -val_f1),
+                    "val_f1_macro": (-val_f1, val_loss)}[selection_metric]
+            if best_rank is None or rank < best_rank:
+                best_rank, best_epoch, stale = rank, epoch, 0
                 torch.save(model.state_dict(), run_dir / "best_model.pth")
             else:
                 stale += 1
@@ -245,13 +250,15 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
                     break
         model.load_state_dict(torch.load(run_dir / "best_model.pth", map_location=device, weights_only=True))
         val_loss, targets, probabilities = collect_predictions(model, val_dataloader, criterion, device)
+        fixed_metrics = classification_metrics(targets, probabilities, threshold)
         if threshold_mode == "optimize_macro_f1":
-            metric_threshold = optimize_class_thresholds(targets, probabilities, beta=threshold_beta)
+            metric_threshold = optimize_class_thresholds(
+                targets, probabilities, beta=threshold_beta,
+                minimum_recall=threshold_minimum_recall,
+            )
             config["category_thresholds"] = metric_threshold.tolist()
         metrics = classification_metrics(targets, probabilities, metric_threshold)
-        clipped = np.clip(probabilities.astype(np.float64), 1e-7, 1 - 1e-7)
-        validation_bce = -np.mean(targets * np.log(clipped)
-                                  + (1 - targets) * np.log1p(-clipped))
+        validation_bce = unweighted_bce(targets, probabilities)
         predicted = probabilities > np.asarray(metric_threshold)
         positives = targets.sum(axis=0)
         recall = np.divide((predicted * targets).sum(axis=0, dtype=np.float64), positives,
@@ -260,14 +267,25 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
             category: {"recall": float(value), "support": int(support)}
             for category, value, support in zip(TOURISM_CATEGORIES, recall, positives)
         }
-        train_loss, train_acc, train_f1 = evaluate_model(model, train_dataloader, criterion, device, metric_threshold)
+        train_loss, train_targets, train_probabilities = collect_predictions(
+            model, train_dataloader, criterion, device
+        )
+        train_metrics = classification_metrics(train_targets, train_probabilities, metric_threshold)
+        train_fixed = classification_metrics(train_targets, train_probabilities, threshold)
         result = {
             "experiment_id": experiment_id, "status": "completed", "decision": "pending",
             "model_type": "sbert", "trained_on": "colab", "config": config,
             "best_epoch": best_epoch, "seconds": time.perf_counter() - started,
             "metrics": {"val_loss": val_loss, "val_bce": float(validation_bce), **metrics,
                         "min_category_recall": float(recall.min()), "train_loss": train_loss,
-                        "train_subset_accuracy": train_acc, "train_f1_macro": train_f1},
+                        "train_subset_accuracy": train_metrics["subset_accuracy"],
+                        "train_f1_macro": train_metrics["f1_macro"],
+                        "f1_gap": train_metrics["f1_macro"] - metrics["f1_macro"],
+                        "fixed_threshold_val_f1_macro": fixed_metrics["f1_macro"],
+                        "fixed_threshold_val_precision_macro": fixed_metrics["precision_macro"],
+                        "fixed_threshold_val_recall_macro": fixed_metrics["recall_macro"],
+                        "fixed_threshold_train_f1_macro": train_fixed["f1_macro"],
+                        "fixed_threshold_f1_gap": train_fixed["f1_macro"] - fixed_metrics["f1_macro"]},
             "validation_category_recall": per_category,
             "history": history, "wandb_url": run.url or "", "run_directory": str(run_dir),
         }

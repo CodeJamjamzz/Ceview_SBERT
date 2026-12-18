@@ -39,22 +39,35 @@ def classification_metrics(targets, probabilities, threshold=0.5):
     }
 
 
-def optimize_class_thresholds(targets, probabilities, beta=1.0, candidates=None):
+def unweighted_bce(targets, probabilities):
+    clipped = np.clip(probabilities.astype(np.float64), 1e-7, 1 - 1e-7)
+    return float(-np.mean(targets * np.log(clipped) + (1 - targets) * np.log1p(-clipped)))
+
+
+def optimize_class_thresholds(targets, probabilities, beta=1.0, candidates=None,
+                              minimum_recall=0.0):
     """Tune one threshold per label on validation predictions using F-beta."""
-    if beta <= 0:
+    if not np.isfinite(beta) or beta <= 0:
         raise ValueError("threshold beta must be positive")
+    if not 0 <= minimum_recall <= 1:
+        raise ValueError("minimum_recall must be in [0, 1]")
     candidates = np.asarray(candidates if candidates is not None else np.arange(0.05, 1.0, 0.05))
-    if candidates.ndim != 1 or not len(candidates) or np.any((candidates < 0) | (candidates > 1)):
+    if candidates.ndim != 1 or not len(candidates) or np.any(~np.isfinite(candidates) | (candidates < 0) | (candidates > 1)):
         raise ValueError("threshold candidates must contain values between 0 and 1")
     thresholds = []
     for category_index in range(probabilities.shape[1]):
-        scores = []
+        scores, recalls = [], []
+        labels = targets[:, category_index]
         for candidate in candidates:
             predictions = probabilities[:, category_index] > candidate
-            scores.append(fbeta_score(targets[:, category_index], predictions, beta=beta,
+            scores.append(fbeta_score(labels, predictions, beta=beta,
                                       zero_division=0))
-        best_score = max(scores)
-        tied = [candidate for candidate, score in zip(candidates, scores) if score == best_score]
+            recalls.append(recall_score(labels, predictions, zero_division=0))
+        eligible = [i for i, recall in enumerate(recalls) if recall >= minimum_recall]
+        if not eligible:
+            eligible = [i for i, recall in enumerate(recalls) if recall == max(recalls)]
+        best_score = max(scores[i] for i in eligible)
+        tied = [candidates[i] for i in eligible if scores[i] == best_score]
         thresholds.append(min(tied, key=lambda value: (abs(value - 0.5), value)))
     return np.asarray(thresholds, dtype=float)
 
