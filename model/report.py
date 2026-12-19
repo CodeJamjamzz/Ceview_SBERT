@@ -73,6 +73,7 @@ def write_report(result, targets, probabilities, destination):
         "<h2>Configuration</h2>" + table([{"parameter": key, "value": value} for key, value in config.items()]) +
         "<h2>Learning curves</h2>" + figure_image(figure, "Training and validation loss, validation macro F1") +
         "<h2>Validation results by category</h2>" + table(rows) +
+        "<h2>Business-weighted validation metrics</h2>" + table([result["validation_group_metrics"]] if "validation_group_metrics" in result else []) +
         "<h2>Validation confusion matrices</h2><p>0 = absent; 1 = present.</p>" + figure_image(confusion, "Per-category confusion matrices") +
         "<h2>Epoch history</h2>" + table(history)
     )

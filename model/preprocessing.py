@@ -3,7 +3,7 @@ import csv
 import random
 
 import torch
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, Sampler
 from transformers import AutoTokenizer
 
 TOURISM_CATEGORIES = [
@@ -102,7 +102,7 @@ def load_data_from_csv(csv_file_path, require_labels=True):
                 f"Our facilities and notable features include {values['features']}."
             )
             story, services = prepare_inputs(story, values["services"])
-            record = {"business_name": values["name"], "business_story": story,
+            record = {"row_id": row_number, "business_name": values["name"], "business_story": story,
                       "services": services, "split": values["split"]}
             if require_labels:
                 if binary_labels:
@@ -153,6 +153,36 @@ class TourismDataset(Dataset):
                 "labels": self.encode_labels(item["labels"])}
 
 
+def business_group(record):
+    return " ".join(record["business_name"].casefold().split())
+
+
+def business_groups(records):
+    groups = {}
+    for index, record in enumerate(records):
+        groups.setdefault(business_group(record), []).append(index)
+    return groups
+
+
+class BusinessGroupSampler(Sampler):
+    """Sample one description per business each epoch, with seeded variation."""
+    def __init__(self, dataset, seed):
+        self.groups = list(business_groups(dataset.data).values())
+        self.random = random.Random(seed)
+        for indices in self.groups:
+            if any(set(dataset.data[i]["labels"]) != set(dataset.data[indices[0]]["labels"])
+                   for i in indices):
+                raise ValueError("Group-balanced training requires consistent labels within each business")
+
+    def __len__(self):
+        return len(self.groups)
+
+    def __iter__(self):
+        indices = [self.random.choice(group) for group in self.groups]
+        self.random.shuffle(indices)
+        return iter(indices)
+
+
 def _multilabel_group_split(groups, validation_fraction=0.1, seed=42, attempts=2000):
     """Choose whole business groups whose label proportions best match development data."""
     keys = sorted(groups)
@@ -193,6 +223,23 @@ def _multilabel_group_split(groups, validation_fraction=0.1, seed=42, attempts=2
     return [key for key in keys if key not in validation_keys], list(best)
 
 
+def grouped_calibration_folds(records, fold_count=5, seed=42):
+    """Assign whole business groups to approximately balanced held-out folds."""
+    groups = {key: [records[i] for i in indices] for key, indices in business_groups(records).items()}
+    if fold_count < 2 or len(groups) < fold_count:
+        raise ValueError("Calibration requires at least one business group per fold")
+    remaining = groups.copy()
+    folds = []
+    for fold_index in range(fold_count - 1):
+        _, held_out = _multilabel_group_split(remaining, validation_fraction=1 / (fold_count - fold_index),
+                                            seed=seed + fold_index, attempts=300)
+        folds.append(set(held_out))
+        for key in held_out:
+            del remaining[key]
+    folds.append(set(remaining))
+    return folds
+
+
 def split_records(records):
     """Reserve Testing rows; split legacy development businesses by all labels."""
     if any(row["split"] in ("train", "val", "test", "excluded_duplicate") for row in records):
@@ -204,7 +251,7 @@ def split_records(records):
                 continue
             if split not in pools:
                 raise ValueError("Do not mix explicit and legacy split formats")
-            key = " ".join(row["business_name"].casefold().split())
+            key = business_group(row)
             if key in assignments and assignments[key] != split:
                 raise ValueError(f"Business appears in multiple splits: {row['business_name']}")
             assignments[key] = split
@@ -214,7 +261,7 @@ def split_records(records):
         return pools["train"], pools["val"], pools["test"]
     groups, assignments, test_data = {}, {}, []
     for item in records:
-        key = " ".join(item["business_name"].casefold().split())
+        key = business_group(item)
         split = item["split"]
         if key in assignments and assignments[key] != split:
             raise ValueError(f"Business appears in both training and testing: {item['business_name']}")

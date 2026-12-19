@@ -173,6 +173,87 @@ class ExperimentTests(unittest.TestCase):
                     self.assertEqual(json.loads((folder / 'results.json').read_text())['status'], 'completed')
             self.assertEqual(run.finish.call_count, 6)
 
+    def test_business_group_sampling_and_targeted_weights(self):
+        from model.preprocessing import BusinessGroupSampler, TourismDataset
+        from model.train import training_positive_weights, WeightedBCELoss
+
+        dataset = TourismDataset.__new__(TourismDataset)
+        dataset.num_classes = 8
+        dataset.data = [
+            {"business_name": "Hotel", "labels": ["Urban & City"]},
+            {"business_name": " hotel ", "labels": ["Urban & City"]},
+            {"business_name": "Museum", "labels": ["Cultural & Heritage"]},
+        ]
+        sampler = BusinessGroupSampler(dataset, 42)
+        for _ in range(4):
+            indices = list(sampler)
+            self.assertEqual(len(indices), 2)
+            self.assertIn(2, indices)
+            self.assertEqual(sum(i in (0, 1) for i in indices), 1)
+        weights = training_positive_weights(dataset, 2, {"Urban & City": 3}, group_balanced=True)
+        self.assertEqual(weights["training_label_counts"]["Urban & City"]["positive"], 1)
+        self.assertEqual(weights["positive_weights"][4], 3)
+        self.assertEqual(weights["positive_weights"][2], 1)
+        criterion = WeightedBCELoss(True, [1] * 8, [1, 1, 1.15, 1, 1.25, 1, 1, 1])
+        self.assertAlmostEqual(criterion.label_multipliers.mean().item(), 1.0, places=6)
+        self.assertGreater(criterion.label_multipliers[4], criterion.label_multipliers[0])
+
+    def test_threshold_precision_and_recall_constraints(self):
+        targets = np.zeros((4, 8))
+        targets[:2, 4] = 1
+        probabilities = np.zeros((4, 8))
+        probabilities[:, 4] = [0.9, 0.7, 0.6, 0.2]
+        thresholds = optimize_class_thresholds(
+            targets, probabilities, candidates=[0.5, 0.65, 0.8],
+            minimum_recall={"Urban & City": 1.0}, minimum_precision={"Urban & City": 1.0},
+        )
+        self.assertAlmostEqual(thresholds[4], 0.65)
+        fallback = optimize_class_thresholds(
+            targets, probabilities, candidates=[0.5, 0.8],
+            minimum_recall={"Urban & City": 1.0}, minimum_precision={"Urban & City": 1.0},
+        )
+        self.assertAlmostEqual(fallback[4], 0.5)
+
+    def test_grouped_calibration_folds_hold_out_each_business_once(self):
+        from model.preprocessing import grouped_calibration_folds
+
+        records = [{"business_name": f"Business {i}", "labels": ["Urban & City"]}
+                   for i in range(10) for _ in range(2)]
+        folds = grouped_calibration_folds(records, fold_count=3)
+        self.assertEqual(len(folds), 3)
+        self.assertEqual(len(set.union(*folds)), 10)
+        self.assertEqual(sum(map(len, folds)), 10)
+        self.assertTrue(all(folds))
+
+    @patch('model.model.AutoModel.from_pretrained', side_effect=lambda *a, **k: TinyBackbone())
+    def test_v3_training_exports_ordered_diagnostics(self, mocked):
+        from model.preprocessing import TourismDataset
+        from model.train import train_model
+
+        def tokenizer(text, **kwargs):
+            return {"input_ids": torch.ones((1, 3), dtype=torch.long),
+                    "attention_mask": torch.ones((1, 3), dtype=torch.long)} if kwargs.get("return_tensors") else {"input_ids": [1, 1, 1]}
+
+        records = [{"row_id": index, "business_name": name, "business_story": "Story", "services": "Tours", "labels": [label]}
+                   for index, (name, label) in enumerate((("Hotel", "Urban & City"), ("Hotel", "Urban & City"), ("Museum", "Cultural & Heritage")))]
+        with patch('model.preprocessing.AutoTokenizer.from_pretrained', return_value=tokenizer):
+            dataset = TourismDataset(records)
+        loader = DataLoader(dataset, batch_size=2, shuffle=False)
+        with tempfile.TemporaryDirectory() as temp:
+            run = MagicMock(url='')
+            with patch('model.train.wandb.init', return_value=run), patch('model.train.__file__', str(Path(temp) / 'model/train.py')):
+                model = train_model(loader, loader, num_epochs=1, architecture='E', group_balanced=True,
+                                    loss_function='weighted_bce', positive_weight_overrides={'Urban & City': 3},
+                                    label_loss_multipliers={'Cultural & Heritage': 1.15}, output_dir=temp,
+                                    threshold_mode='optimize_macro_f1', calibration_thresholds=[0.4] * 8)
+            result = model.experiment_result
+            self.assertEqual(result['config']['effective_train_samples_per_epoch'], 2)
+            self.assertEqual(result['config']['category_thresholds'], [0.4] * 8)
+            self.assertEqual(result['validation_group_count'], 2)
+            predictions = json.loads((Path(result['run_directory']) / 'validation_predictions.json').read_text())
+            self.assertEqual([row['row_id'] for row in predictions['rows']], [0, 1, 2])
+            self.assertEqual(predictions['first_description_count'], 2)
+
     def test_notebook_matches_modules(self):
         root = Path(__file__).resolve().parents[1]
         notebook = json.loads((root / 'training/train_model.ipynb').read_text(encoding='utf-8'))
