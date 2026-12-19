@@ -51,7 +51,7 @@ Upload `training/train_model.ipynb` to Google Colab and select a GPU runtime. Th
 - The three best candidates with at least 0.70 recall in every category, 0.90 macro precision, and a training-validation macro F1 gap of at most 0.05 advance to multiple-seed evaluation. The default seeds are `[42, 123, 2026]`, so the notebook reuses the screening run and adds up to six runs after the default 30 screening trials. The champion must meet the recall, precision and gap requirements on every finalist seed and achieve mean validation macro F1 of at least 0.88. It ranks eligible configurations by mean macro F1 and uses unweighted validation BCE as a common tie-breaker across loss strategies.
 - Set `RUN_STAGED_SEARCH=False` for the manual settings, architecture overrides, or the regular hyperparameter grid. `SEEDS` controls repetitions in both modes.
 - Legacy splitting evaluates all eight labels over 2,000 deterministic candidate group assignments and selects the validation assignment closest to the development label proportions. Explicit CSV assignments remain unchanged.
-- Each run saves `best_model.pth`, `results.json`, and `{architecture_type}_report.html` in a unique configuration folder. `SELECTION_METRIC` determines whether checkpointing and early stopping prioritize validation macro F1 or validation loss.
+- Each run saves `best_model.pth`, `results.json`, and `{architecture_type}_report.html` in a unique configuration folder. Checkpointing and early stopping can prioritize validation macro F1, training-objective validation loss, or unweighted validation BCE.
 - Run folders and W&B names use `{architecture}_seed-{seed}_{threshold}_h-{hidden}_drop-{dropout}_loss-{loss}_{timestamp}`. Global thresholds include their value, per-category thresholds list all eight values in category order, and validation-optimized thresholds use `thr-auto-fbeta-{beta}`. Decimal points appear as `p`, for example `0p4`, so names remain filesystem-safe.
 - Reports contain configuration, training and validation loss curves, validation macro F1 curves, per-category metrics, confusion matrices, duration, parameter counts, and a W&B link when available. Final training metrics use the restored checkpoint with dropout disabled.
 - The notebook also saves dataset fingerprint/split records, a comparison table, and a downloadable report archive. Google Drive storage is enabled by default to preserve checkpoints after runtime disconnection.
@@ -60,6 +60,83 @@ Upload `training/train_model.ipynb` to Google Colab and select a GPU runtime. Th
 Load a checkpoint with its matching architecture configuration. A, D, E, and F output logits; apply sigmoid before thresholding. B and C already return probabilities. The inference helper handles both output types.
 
 The notebook bundles copies of `model.py`, `preprocessing.py`, `evaluate.py`, `report.py`, and `train.py`. Keep those cells synchronized when changing the source modules. Run `python -m unittest training.test_inputs training.test_experiments -v` for offline checks using a tiny fake backbone, without downloading SBERT or running heavy training.
+
+## Recommended Colab configuration (version 2)
+
+Use the following settings in the **Experiment settings** cell to conduct a wider search for configurations that reduce overfitting and improve weak-category recall. The notebook ships with 10 trials per architecture. Increase this to 20 for the recommended extended experiment when GPU time permits. The larger search explores more combinations of hyperparameters, and improvement depends on the measured validation results.
+
+| Input | Recommended value | Purpose and behavior |
+| --- | --- | --- |
+| `ARCHITECTURE` | `D,E,F` | Compare one unfrozen transformer layer (D), two unfrozen layers (E), and frozen SBERT with gated fusion (F). These variants help determine how much fine-tuning the dataset supports. |
+| `RUN_STAGED_SEARCH` | `True` | Run the automated screening and finalist evaluation procedure. |
+| `TRIALS_PER_ARCHITECTURE` | `20` | Number of screening configurations for each architecture, including the matched loss controls. |
+| `FINALIST_COUNT` | `3` | Maximum number of eligible configurations across all architectures that advance to additional seeds. |
+| `SEARCH_SEED` | `42` | Controls random configuration sampling and the seed used for the initial screening runs. |
+| `SEEDS` | `[42, 123, 2026]` | Defines the seeds used to measure finalist stability across initialization, dropout and training data order. |
+| `MIN_CATEGORY_RECALL` | `0.70` | Minimum validation recall for every category. Also guides automatic threshold optimization in staged search. |
+| `TARGET_MACRO_F1` | `0.88` | Minimum mean validation macro F1 required of the winning configuration across finalist seeds. |
+| `MIN_MACRO_PRECISION` | `0.90` | Minimum validation macro precision required for screening and each finalist seed. Limits false positives. |
+| `MAX_F1_GAP` | `0.05` | Maximum permitted training macro F1 minus validation macro F1 at the saved thresholds, expressed as a proportion (5 percentage points). |
+| `POSITIVE_WEIGHT_CAP` | `5.0` | Upper bound on positive class weights. Staged search compares weighted BCE with caps of 2 and this value. |
+| `LOSS_FUNCTION` | `auto` | Select the architecture-compatible BCE loss in manual mode. Staged search automatically compares its own loss strategies. |
+| `SELECTION_METRIC` | `val_f1_macro` | Select the checkpoint criterion in manual mode. Staged loss controls use fixed-threshold macro F1, and sampled trials compare macro F1 and unweighted validation BCE. |
+| `THRESHOLD_MODE` | `optimize_macro_f1` | Optimize thresholds individually using validation predictions in manual mode. Staged search always uses this mode. |
+| `RUN_HYPERPARAMETER_GRID` | `False` | The regular grid is a separate manual experiment mode. Staged search samples its own configurations. |
+| `MODEL_OVERRIDES` | `{}` | Optional manual architecture-specific seed and threshold settings. Leave empty during staged search. |
+| `WANDB_MODE` | `online` | Send experiment metrics to Weights & Biases after login. `offline` records locally and `disabled` turns tracking off. |
+| `WANDB_ENTITY` | `None` | Use the default W&B account, or specify a team when required. |
+| `SAVE_TO_DRIVE` | `True` | Store checkpoints, reports and session records in Google Drive so they survive Colab runtime disconnection. |
+
+With D, E and F, 20 trials per architecture produce 60 screening runs. Up to three eligible configurations then run with the two additional seeds, for up to six more runs (66 total). The screening seed is already included in `SEEDS`, so its results are reused. At the notebook default of 10 trials, the equivalent maximum is 36 runs. The number of finalist runs can be smaller when fewer configurations qualify.
+
+### Training, regularization and threshold inputs
+
+The following settings define the matched baseline controls or the manual configuration. Staged search samples its own values where indicated.
+
+| Input | Baseline value | Purpose | Staged search values |
+| --- | --- | --- | --- |
+| `EPOCHS` | `20` | Maximum number of full passes through training data per run. Early stopping may end a run sooner. | 20 |
+| `LEARNING_RATE` | `0.001` | Classifier learning rate. Smaller steps can improve optimization stability. | `1e-4`, `3e-4`, `1e-3` |
+| `BACKBONE_LEARNING_RATE` | `1e-5` | Learning rate for unfrozen SBERT layers in D and E. Small updates help retain pretrained representations. | `5e-6`, `1e-5`, `2e-5` |
+| `PATIENCE` | `5` | Consecutive epochs without a checkpoint-metric improvement before stopping. | 2, 3, 5 |
+| `BATCH_SIZE` | `16` | Number of training examples processed in one batch. Affects memory use and optimizer updates. | Configured batch size |
+| `HIDDEN_SIZE` | `256` | Number of units in the classifier's hidden layer. A smaller head can reduce memorization. | 128, 256 |
+| `DROPOUT` | `0.3` | Fraction of hidden activations randomly zeroed during training. Higher values can reduce reliance on individual features. | 0.4, 0.5, 0.6 |
+| `WEIGHT_DECAY` | `0.01` | Optimizer regularization that discourages large weights. | 0.01, 0.02, 0.05, 0.1 |
+| `FOCAL_GAMMA` | `2.0` | Focal loss focusing parameter. Larger gamma reduces the contribution of easy examples and emphasizes difficult predictions. | 1.0, 1.5, 2.0 for focal loss |
+| `GLOBAL_THRESHOLD` | `0.5` | A single probability cutoff for all categories in manual global mode and before automatic tuning. | Fixed at 0.5 for checkpoint metrics |
+| `CLASS_THRESHOLDS` | `[0.5] * 8` | Eight manual thresholds in the category order in [model.md](model.md). Used only in manual per-category mode. | Automatically optimized |
+| `THRESHOLD_MINIMUM_RECALL` | `0.0` | Optional minimum recall constraint for manual automatic tuning. | Uses `MIN_CATEGORY_RECALL` |
+| `THRESHOLD_BETA` | `1.0` | F-beta objective for threshold tuning. Values above 1 favor recall, while values below 1 favor precision. | Configured beta |
+
+The six matched loss controls use the baseline hyperparameters to isolate the effect of different loss functions (BCE, weighted BCE with caps 2 and 5, and focal gamma 1.0, 1.5 and 2.0). With 20 trials, the other 14 per architecture are unique configurations sampled reproducibly from the staged search space. `GRID_HEAD_LEARNING_RATES`, `GRID_BACKBONE_LEARNING_RATES`, `GRID_WEIGHT_DECAYS`, `GRID_BATCH_SIZES`, `GRID_HIDDEN_SIZES`, `GRID_DROPOUTS`, `GRID_PATIENCES`, and `GRID_LOSS_FUNCTIONS` define the Cartesian product of manual hyperparameter options when staged search is disabled and the regular grid is enabled.
+
+## Version 2 experiment procedure
+
+1. Open `training/train_model.ipynb` in Colab, select a GPU runtime, enter the recommended settings, and run the setup and bundled-module cells. Upload `dataset/tourism-classification-enhanced-balanced.csv` in the dataset cell. The notebook preserves the 1,093 training, 121 validation and 158 testing assignments and saves `data_split.json` with the dataset fingerprint and membership.
+2. **Screening:** Run the six matched loss controls and reproducibly sampled configurations per architecture using seed 42. Each run learns only from training data, evaluates checkpoints on validation data, and restores the best checkpoint after early stopping or the epoch limit. `val_f1_macro` favors classification performance at threshold 0.5. `val_bce` favors lower unweighted validation binary cross-entropy, a probability-based criterion shared across different training losses.
+3. **Threshold optimization:** On the restored checkpoint, evaluate thresholds from 0.05 to 0.95 in steps of 0.05 for each of the eight categories. Predictions use the strict comparison `probability > threshold`. Maximize validation F-beta among thresholds meeting the recall floor when feasible. When no threshold reaches the floor, use the highest attainable recall and then the best F-beta. Ties in F-beta favor thresholds closest to 0.5. Save the selected thresholds and compute training and validation metrics using the same thresholds. Retain fixed-threshold metrics and F1 gaps for comparison before and after tuning.
+4. **Screening eligibility:** Require at least 70% recall in every category, at least 90% macro precision, and a training-validation macro F1 gap of at most 5 percentage points. Rank eligible runs by highest validation macro F1, breaking ties by lowest unweighted validation BCE. Advance up to three configurations. The 88% macro F1 target applies to the finalist mean, so a screening run below 88% can still advance.
+5. **Finalist evaluation:** Repeat the selected configurations with seeds 123 and 2026, using the same dataset split and hyperparameters. Each run selects its own checkpoint and tunes thresholds independently on validation data. Calculate the mean and standard deviation of macro F1 and the mean unweighted validation BCE. Require the recall, precision, and F1-gap targets on every seed and mean macro F1 of at least 88%. A lower-performing seed cannot be hidden by an average for these eligibility criteria.
+6. **Champion selection:** Rank eligible configurations by highest mean validation macro F1, then lowest mean unweighted validation BCE. Within the winning configuration, select the individual checkpoint with the highest validation macro F1 and then lowest validation BCE. If no configuration qualifies, review the reported weak categories, gaps and individual runs before another development experiment. The notebook records `no_eligible_champion` and provides no accepted checkpoint for final testing in that session.
+7. **Final test:** After reviewing the selection, enter the champion's experiment ID into `ACCEPTED_EXPERIMENT_ID` in the optional final-test cell. The notebook verifies the dataset fingerprint and evaluates the reserved test set using the selected checkpoint and saved thresholds. Keep this cell empty throughout screening and finalist evaluation. The session prevents a second final-test result from overwriting the first.
+
+### Interpret the results
+
+| Artifact | Purpose |
+| --- | --- |
+| `data_split.json` | Dataset fingerprint and exact split membership for reproducibility. |
+| `experiment_plan.json` | Staged search configurations, seeds, thresholds and performance targets. |
+| `results.json` and architecture HTML report | Individual run settings, learning curves, weights, thresholds, category metrics, F1 gaps and confusion matrices. |
+| `comparison.json` | Ranked individual screening and finalist runs, including per-category recall and target flags. |
+| `aggregate_comparison.json` | Finalist configuration means, macro F1 standard deviation, minimum recall and precision, and maximum F1 gap across seeds. |
+| `champion_selection.json` | Winning configuration, checkpoint path, locked decision thresholds and selection status. |
+| `test_results.json` | Optional final held-out evaluation for the accepted champion. |
+| `reports.zip` | Downloadable archive of JSON records and HTML reports. Checkpoints are stored separately. |
+
+The fixed-threshold F1 gap helps identify improvements in the learned classifier before calibration. The optimized F1 gap measures training and validation performance using the saved category thresholds. Consider both gaps alongside recall, precision, unweighted validation BCE, and seed variability. Thresholds and configurations are selected using the same validation set, so the final held-out test provides the independent assessment of generalization. The thresholds, hyperparameters and performance targets specify the experiments and selection process. Their ability to reduce overfitting remains subject to the measured results.
+
+For the completed December 18, 2026 experiment, see [version 2 experiment results and research interpretation](experimentation_methodology.md#version-2-experiment-results-and-research-interpretation). The [proposed production acceptance criteria](experimentation_methodology.md#proposed-production-acceptance-criteria) define the rationale for the stricter proposed goals of 90% mean macro F1, 90% minimum macro precision, 75% minimum category recall, a maximum F1 gap of 5 percentage points and F1 standard deviation of at most 2 percentage points. These goals support the research's production readiness decision. The current notebook enforces these Version 3 targets in staged and manual experiments, including the standard deviation limit and complete configured seed coverage. If no configuration qualifies, it records the failed requirements and exports the highest-validation-F1 individual checkpoint for development. Only an accepted champion can enter the final test. The final download includes the selected checkpoint and reports. The earlier Version 2 settings and procedure above are historical.
 
 ## Regularization and thresholds
 The default head uses 256 hidden units, dropout 0.3, and weight decay 0.01. A through C and F keep SBERT frozen. D and E partially fine-tune it. Early stopping restores the checkpoint selected by the configured validation metric. The staged search compares fixed-threshold validation macro F1 and unweighted validation BCE for checkpointing and early stopping.
@@ -71,3 +148,14 @@ Reload checkpoints with `get_model(architecture=config["architecture_type"], hid
 Manual threshold modes are `global`, `per_category`, and `optimize_macro_f1`. Automatic tuning uses validation predictions from the restored checkpoint and stores eight thresholds in category order. During checkpoint selection, automatic mode uses the fixed global threshold. `THRESHOLD_BETA=1.0` maximizes per-category F1. Values below 1 favor precision and values above 1 favor recall. Staged tuning maximizes F-beta among candidate thresholds meeting the minimum category recall whenever feasible. If none meet the floor, it chooses the best F-beta among the highest-recall candidates. Final eligibility uses the actual measured recall and macro precision. W&B and `results.json` record the mode, beta, global threshold, and final category thresholds.
 
 The notebook records per-run recall in `comparison.json`, seed variability in `aggregate_comparison.json`, and the decision in `champion_selection.json`. To run the separate final test, enter the accepted champion's experiment ID in the optional final-test cell. The cell checks the dataset fingerprint and refuses to overwrite an existing `test_results.json` in the same session.
+
+
+## Version 3 Colab workflow
+
+Upload `dataset/tourism-classification-enhanced-balanced-v3.csv` using `training/train_model.ipynb`. The notebook defaults to `RUN_V3_ABLATION=True` and `RUN_STAGED_SEARCH=True`. It compares the Version 2 architecture E settings on the revised training set with and without one-description-per-business sampling, selects the stronger data treatment, and runs the isolated loss and regularization trials including architecture D. Up to two qualifying configurations advance to the remaining seeds. The previous random staged search is available through `RUN_V3_ABLATION=False`. Manual trials use `GROUP_BALANCED`, `POSITIVE_WEIGHT_OVERRIDES`, and `LABEL_LOSS_MULTIPLIERS` with `RUN_STAGED_SEARCH=False`.
+
+Targeted weighting uses the cap-2 training-derived positive weights and replaces only explicitly selected category weights. Label multipliers apply to both positive and negative BCE terms and are normalized to average one. Group-balanced training samples one description per normalized business name each epoch and calculates class weights from unique businesses. Final training metrics evaluate every training description with dropout disabled.
+
+`TARGETED_THRESHOLDS=True` uses the category-specific precision and recall goals from the V3 plan during validation threshold tuning. The reports also record metrics using the V2-style validation threshold method for comparison. `validation_predictions.json` and `training_predictions.json` contain source record identifiers, labels, scores, thresholds, token lengths, truncation, category confusion counts, precision-recall curves, and equally business-weighted metrics. The 128-token input contract is retained. Review truncation before experimenting with input changes.
+
+The revised CSV preserves test records and membership but changes two Urban validation annotations for N Hotel. Set `COMPARE_ORIGINAL_VALIDATION=True` and upload the original V2 CSV to compare both versions of the annotations at the same saved thresholds. The notebook checks matching validation descriptions and membership and records the original fingerprint. Validation-based calibration is the default. To confirm a finalist with grouped out-of-fold calibration, set `RUN_STAGED_SEARCH=False`, select its architecture and exact hyperparameters, and set `CALIBRATION_FOLDS=5`. Each fold separates fit, early-stopping, and calibration businesses within the training pool. The pooled predictions tune thresholds, then the full-training checkpoint uses those fixed thresholds on validation. Compare the resulting multi-seed metrics against the validation-calibrated finalist. The download includes the champion or highest-F1 development checkpoint and its configuration, and failed acceptance criteria remain visible in `champion_selection.json`.
