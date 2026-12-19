@@ -14,9 +14,9 @@ import wandb
 
 from .evaluate import (collect_predictions, classification_metrics,
                        optimize_class_thresholds, unweighted_bce, development_diagnostics,
-                       category_threshold_constraints)
+                       category_threshold_constraints, compare_threshold_calibration)
 from .model import get_model
-from .preprocessing import TOURISM_CATEGORIES, TourismDataset, BusinessGroupSampler, business_groups, business_group, grouped_calibration_folds, _multilabel_group_split
+from .preprocessing import MODEL_NAME, TOURISM_CATEGORIES, TourismDataset, BusinessGroupSampler, business_groups, business_group, grouped_calibration_folds, _multilabel_group_split
 from .report import write_report
 
 ARCHITECTURES = {
@@ -229,7 +229,10 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
         "architecture_type": architecture,
         "run_name": run_name,
         "architecture": ARCHITECTURES[architecture].replace("512", str(hidden_size)).replace("0.1", str(dropout)),
-        "backbone": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        "backbone": MODEL_NAME,
+        "preprocessing": {"inputs": ["business_story", "services"],
+                          "max_length": getattr(train_dataloader.dataset, "max_length", 128)},
+        "label_order": list(TOURISM_CATEGORIES),
         "epochs": num_epochs, "learning_rate": learning_rate, "seed": seed,
         "device": str(device), "early_stopping_patience": patience,
         "optimizer": optimizer_class.__name__, "loss_function": criterion.__class__.__name__,
@@ -344,6 +347,13 @@ def train_model(train_dataloader, val_dataloader, num_epochs=20, learning_rate=0
             diagnostics = development_diagnostics(val_dataloader.dataset, ordered_targets, ordered_probabilities,
                                                   metric_threshold, threshold)
             v2_thresholds = optimize_class_thresholds(ordered_targets, ordered_probabilities, minimum_recall=0.70)
+            v3_thresholds = optimize_class_thresholds(
+                ordered_targets, ordered_probabilities, minimum_recall={category: 0.88 if category == "Cultural & Heritage" else 0.85 if category == "Urban & City" else 0.75 for category in TOURISM_CATEGORIES},
+                minimum_precision={"Urban & City": 0.85, "Cultural & Heritage": 0.90}, beta=threshold_beta)
+            if threshold_mode == "optimize_macro_f1" and calibration_thresholds is None:
+                result["v3_v4_threshold_comparison"] = compare_threshold_calibration(
+                    ordered_targets, ordered_probabilities, v3_thresholds,
+                    threshold_minimum_recall, threshold_minimum_precision, threshold_beta)
             result["v2_style_validation_metrics"] = classification_metrics(ordered_targets, ordered_probabilities, v2_thresholds)
             result["v2_style_category_thresholds"] = v2_thresholds.tolist()
             result["validation_group_metrics"] = diagnostics["group_metrics"]

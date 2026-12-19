@@ -159,3 +159,26 @@ Targeted weighting uses the cap-2 training-derived positive weights and replaces
 `TARGETED_THRESHOLDS=True` uses the category-specific precision and recall goals from the V3 plan during validation threshold tuning. The reports also record metrics using the V2-style validation threshold method for comparison. `validation_predictions.json` and `training_predictions.json` contain source record identifiers, labels, scores, thresholds, token lengths, truncation, category confusion counts, precision-recall curves, and equally business-weighted metrics. The 128-token input contract is retained. Review truncation before experimenting with input changes.
 
 The revised CSV preserves test records and membership but changes two Urban validation annotations for N Hotel. Set `COMPARE_ORIGINAL_VALIDATION=True` and upload the original V2 CSV to compare both versions of the annotations at the same saved thresholds. The notebook checks matching validation descriptions and membership and records the original fingerprint. Validation-based calibration is the default. To confirm a finalist with grouped out-of-fold calibration, set `RUN_STAGED_SEARCH=False`, select its architecture and exact hyperparameters, and set `CALIBRATION_FOLDS=5`. Each fold separates fit, early-stopping, and calibration businesses within the training pool. The pooled predictions tune thresholds, then the full-training checkpoint uses those fixed thresholds on validation. Compare the resulting multi-seed metrics against the validation-calibrated finalist. The download includes the champion or highest-F1 development checkpoint and its configuration, and failed acceptance criteria remain visible in `champion_selection.json`.
+
+
+## Version 4 Colab workflow
+
+Use `training/train_model.ipynb` with `dataset/tourism-classification-enhanced-balanced-v3.csv`. The corrected V3 dataset and reserved splits are retained. Choose `ARCHITECTURE` as a comma-separated subset of A through F, or `ALL`. With staged search and the existing `RUN_V3_ABLATION` switch enabled, each selected architecture receives two data controls, followed by six targeted trials using its preferred data treatment. D and E also receive two smaller backbone learning rate trials. Up to two eligible configurations across the selected architectures advance to the remaining seeds. Manual and conventional staged search remain available.
+
+The targeted threshold grid has 0.05 increments from 0.05 to 0.95. Cultural & Heritage uses minimum recall 0.80 and minimum precision 0.90. Urban & City uses 0.85 for both. The other labels use recall 0.75 with no specific precision floor. Reports include achieved category precision, recall, F1, confusion counts and target flags. Newly trained validation predictions also include a comparison with the V3 threshold constraints.
+
+Before retraining, enable `COMPARE_V3_PREDICTIONS` and upload the V3 report archive when prompted. The notebook checks the dataset fingerprint and validation row membership and labels, then recalibrates the saved validation scores under the revised constraints. It saves original and revised category metrics and thresholds in `v3_recalibration.json`. This controlled comparison uses the same probabilities for both threshold treatments.
+
+The five V3 production acceptance targets and complete finalist seed coverage remain in force. The final cell downloads the reports archive and automatically requests a separate `best_model.pth` download when a champion is selected. The archive includes the associated `results.json`, which records the architecture, hidden size, dropout, backbone, input order, token limit, label order and selected decision thresholds. If no configuration qualifies, the development reports remain available and the standalone champion download is skipped. The optional held-out test still requires explicit acceptance of the champion ID.
+
+### Controlled V3 prediction recalibration
+
+The saved V3 report archive (`reports (2)`, dataset SHA-256 `38c50b38b8d84807776de16be6f06fb59986c78fde3acd5de2bff07e083279bf`) matches the repository V3 CSV. Recalibration of Architecture E with Cultural & Heritage positive weight 2.5 produced the following validation results using the original scores.
+
+| Seed | Cultural precision (V3 to V4) | Cultural recall (V3 to V4) | Cultural F1 (V3 to V4) | TP / FP / FN (V3 to V4) | Macro F1 (V3 to V4) | Macro precision (V3 to V4) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 42 | 75.00% to 92.00% | 88.89% to 85.19% | 81.36% to 88.46% | 24 / 8 / 3 to 23 / 2 / 4 | 90.73% to 91.62% | 91.72% to 93.84% |
+| 123 | 62.50% to 91.67% | 92.59% to 81.48% | 74.63% to 86.27% | 25 / 15 / 2 to 22 / 2 / 5 | 90.61% to 92.06% | 88.82% to 92.47% |
+| 2026 | 77.42% to 88.00% | 88.89% to 81.48% | 82.76% to 84.62% | 24 / 7 / 3 to 22 / 3 / 5 | 90.05% to 90.28% | 89.01% to 90.34% |
+
+Urban & City and the other six labels had identical category metrics for all three seeds. Cultural precision still misses the 90% tuning target for seed 2026. The three recalibrated validation scores meet the macro F1 and macro precision goals individually. These results come from threshold tuning on validation, and fresh Colab experiments must establish the full acceptance outcome, including training-validation gaps and held-out performance.

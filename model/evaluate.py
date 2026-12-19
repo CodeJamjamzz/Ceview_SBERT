@@ -91,6 +91,36 @@ def optimize_class_thresholds(targets, probabilities, beta=1.0, candidates=None,
     return np.asarray(thresholds, dtype=float)
 
 
+def compare_threshold_calibration(targets, probabilities, original_thresholds,
+                                  minimum_recall, minimum_precision, beta=1.0):
+    """Compare saved decisions with revised constraints on identical development scores."""
+    targets = np.asarray(targets)
+    probabilities = np.asarray(probabilities)
+    revised = optimize_class_thresholds(targets, probabilities, beta=beta,
+                                        minimum_recall=minimum_recall, minimum_precision=minimum_precision)
+    recall_floors = category_threshold_constraints(minimum_recall)
+    precision_floors = category_threshold_constraints(minimum_precision)
+    comparison = {}
+    for name, thresholds in (("original", original_thresholds), ("revised", revised)):
+        thresholds = np.broadcast_to(np.asarray(thresholds, dtype=float), (len(TOURISM_CATEGORIES),))
+        predictions = probabilities > thresholds
+        categories = {}
+        for index, (category, matrix) in enumerate(zip(TOURISM_CATEGORIES, multilabel_confusion_matrix(targets, predictions))):
+            tn, fp, fn, tp = map(int, matrix.ravel())
+            precision = tp / (tp + fp) if tp + fp else 0.0
+            recall = tp / (tp + fn) if tp + fn else 0.0
+            categories[category] = {
+                "threshold": float(thresholds[index]), "tp": tp, "fp": fp, "fn": fn, "tn": tn,
+                "precision": precision, "recall": recall,
+                "f1": 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 0.0,
+                "precision_target_met": bool(precision >= precision_floors[index]),
+                "recall_target_met": bool(recall >= recall_floors[index]),
+            }
+        comparison[name] = {"metrics": classification_metrics(targets, probabilities, thresholds),
+                            "categories": categories, "thresholds": thresholds.tolist()}
+    return comparison
+
+
 def evaluate_model(model, dataloader, criterion, device="cpu", threshold=0.5):
     loss, targets, probabilities = collect_predictions(model, dataloader, criterion, device)
     metrics = classification_metrics(targets, probabilities, threshold)
